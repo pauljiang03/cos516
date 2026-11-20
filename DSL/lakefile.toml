@@ -1,0 +1,15 @@
+name = "DSL"
+version = "0.1.0"
+defaultTargets = ["GEMM", "PTX", "DSL"]
+
+[[lean_lib]]
+name = "GEMM"
+globs = ["GEMM.+"]
+
+[[lean_lib]]
+name = "PTX"
+globs = ["PTX.+"]
+
+[[lean_lib]]
+name = "DSL"
+roots = []
