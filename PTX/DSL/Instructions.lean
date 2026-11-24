@@ -1,0 +1,62 @@
+import DSL.Registers
+
+-- source operand (register or constant)
+inductive Src (w : Nat) where
+  | reg (r : Reg w)
+  | imm (v : BitVec w)
+
+abbrev Src16 := Src 16
+abbrev Src32 := Src 32
+abbrev Src64 := Src 64
+
+-- register can be used as source
+instance {w : Nat} : Coe (Reg w) (Src w) := ⟨Src.reg⟩
+
+-- number literal can be used as source
+instance {w n : Nat} : OfNat (Src w) n where
+  ofNat := .imm (BitVec.ofNat w n)
+
+-- source for mov_u32 instruction
+inductive MovSrc32 where
+  | src (s : Src32)
+  | special (s : SpecialReg)
+
+-- Src32, Reg32, SpecialReg, Nat can be used as MovSrc32
+instance : Coe Src32 MovSrc32 := ⟨MovSrc32.src⟩
+instance : Coe Reg32 MovSrc32 := ⟨fun r => .src (.reg r)⟩
+instance : Coe SpecialReg MovSrc32 := ⟨MovSrc32.special⟩
+instance {n : Nat} : OfNat MovSrc32 n where
+  ofNat := .src (.imm (BitVec.ofNat 32 n))
+
+-- registers for input/output of mma per thread
+structure MmaOperands where
+  d : Vector Reg32 4 -- 128 / 32 f32
+  a : Vector Reg32 4 -- 256 / 32 f16 (x2 f16 in r32)
+  b : Vector Reg32 2 -- 128 / 32 f16
+  c : Vector Reg32 4 -- 128 / 32 f32
+  -- each d register is unique to each other
+  dDistinct : d.toList.Nodup := by decide
+
+-- defines the set of PTX instructions supported
+inductive Instr where
+  -- move
+  | mov_u16 (dst : Reg16) (src : Src16)
+  | mov_b32 (dst : Reg32) (src : Src32)
+  | mov_u32 (dst : Reg32) (src : MovSrc32)
+  -- int arithmetic
+  | add_s32 (dst : Reg32) (a b : Src32)
+  | add_s64 (dst : Reg64) (a b : Src64)
+  | mul_wide_u32 (dst : Reg64) (a b : Src32)
+  | mad_wide_u32 (dst : Reg64) (a b : Src32) (c : Src64)
+  | mad_wide_s32 (dst : Reg64) (a b : Src32) (c : Src64)
+  -- bit operations
+  | and_b32 (dst : Reg32) (a b : Src32)
+  | or_b32 (dst : Reg32) (a b : Src32)
+  | xor_b32 (dst : Reg32) (a b : Src32)
+  | shl_b32 (dst : Reg32) (a b : Src32)
+  | bfe_u32 (dst : Reg32) (a pos len : Src32)
+  | bfe_s32 (dst : Reg32) (a pos len : Src32)
+  -- floating point
+  | add_f32 (dst : Reg32) (a b : Src32)
+  -- matmul
+  | mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 (ops : MmaOperands)
