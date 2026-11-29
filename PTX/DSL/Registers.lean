@@ -1,3 +1,5 @@
+import DSL.Memory
+
 -- register(s)
 structure Reg (w : Nat) where
   id : Nat
@@ -24,6 +26,19 @@ inductive SpecialReg where
 
 -- state of all threads in a warp
 abbrev WarpState := Fin 32 → LaneState
+
+-- values of kernel parameters
+structure Params where
+  b32 : Nat → BitVec 32
+  b64 : Nat → BitVec 64
+
+-- state of warp and memory
+structure State where
+  warp : WarpState
+  shared : SharedMem
+  global : GlobalMem
+  async : Fin 32 → AsyncState -- copies that are incomplete for each lane
+  params : Params -- kernel parameters
 
 -- new LaneState where dst holds value v (other registers unchanged)
 def LaneState.set16 (s : LaneState) (dst : Reg16) (v : BitVec 16) : LaneState :=

@@ -12,6 +12,10 @@ def MovSrc32.read (src : MovSrc32) (s : LaneState) : BitVec 32 :=
   | .src x => x.read s.r32
   | .special x => s.special x
 
+-- reads the address (value of base reg + offset)
+def Addr.read {w : Nat} (addr : Addr w) (regs : Reg w → BitVec w) : BitVec w :=
+  regs addr.base + addr.offset
+
 -- signed true for bfe_s32 and false for bfe_u32
 -- extract bits [pos, pos + len - 1] from a
 def bfe32 (signed : Bool) (a pos len : BitVec 32) : BitVec 32 :=
@@ -50,10 +54,11 @@ def MmaOperands.readInputs (ops : MmaOperands) (warp : WarpState) (lane : Fin 32
 -- given a, b, c of all 32 threads, outputs 4 output values of a single thread
 abbrev MmaFunc := (Fin 32 → MmaLaneInputs) → Fin 32 → Vector (BitVec 32) 4
 
--- floating point operations
+-- floating point operations (uninterpreted)
 structure Arith where
   mma : MmaFunc
   addRound : BitVec 32 → BitVec 32 → BitVec 32
+  cvtF16 : BitVec 32 → BitVec 16
 
 -- symbolic add, fix order to simulate commutativity
 def Arith.addF32 (arith : Arith) (x y : BitVec 32) : BitVec 32 :=
@@ -61,7 +66,7 @@ def Arith.addF32 (arith : Arith) (x y : BitVec 32) : BitVec 32 :=
 
 -- executes mma, writes outputs to the 4 registers of d in each lane
 def stepMma (mma : MmaFunc) (ops : MmaOperands) (before : WarpState) : WarpState :=
-  let result := mma (ops.readInputs before) -- read inputs and compute (blackbox) outputs
+  let result := mma (ops.readInputs before) -- read inputs and compute (uninterpreted) outputs
   fun lane =>
     { before lane with
       r32 := fun reg =>
@@ -71,15 +76,77 @@ def stepMma (mma : MmaFunc) (ops : MmaOperands) (before : WarpState) : WarpState
         -- else keep original value
         | none => (before lane).r32 reg }
 
+-- writes 4 values of 32 bits into memory for one thread
+def storeV4 {w : Nat} (mem : Mem w) (addr : BitVec w) (vals : Vector (BitVec 32) 4) : Mem w :=
+  let m0 := mem.write32 addr vals[0]
+  let m1 := m0.write32 (addr + 4) vals[1]
+  let m2 := m1.write32 (addr + 8) vals[2]
+  m2.write32 (addr + 12) vals[3]
+
+-- creates new mem, calls storeV4 for each of its 32 lanes
+def storeWarp {w : Nat} (warp : WarpState) (addrOf : LaneState → BitVec w)
+    (src : Vector Reg32 4) (mem : Mem w) : Mem w :=
+  (List.finRange 32).foldl
+    (fun m lane => storeV4 m (addrOf (warp lane)) (readRegs warp lane src)) mem
+
+-- ldmatrix ... x4 loads 4 small matrices from shared memory
+-- each matrix has 8 rows and each row has 8 elements of 16 bits
+-- 32 rows and each warp has 32 lanes (each lane gives the address of one row)
+
+-- gives the address in shared memory of one row of one matrix that ldmatrix loads
+def ldmatrixRowAddr (addr : Addr 32) (warp : WarpState) (k i : Nat) : BitVec 32 :=
+  addr.read (warp (Fin.ofNat 32 (8 * k + i))).r32
+
+-- gives the 32 bit value that one lane gets from one of the 4 matrices (2 elements per matrix per lane)
+def ldmatrixValue (trans : Bool) (addr : Addr 32) (shared : SharedMem) (warp : WarpState)
+    (lane : Fin 32) (k : Nat) : BitVec 32 :=
+  -- lanes are in 8 sets of 4 (each lane holds 2 elements per matrix)
+  -- one set holds one row of a matrix or one column with trans
+  let g := lane.val / 4
+  let t := lane.val % 4
+  if trans then
+    let lo := shared.read16 (ldmatrixRowAddr addr warp k (2 * t) + BitVec.ofNat 32 (2 * g))
+    let hi := shared.read16 (ldmatrixRowAddr addr warp k (2 * t + 1) + BitVec.ofNat 32 (2 * g))
+    hi ++ lo
+  else
+    shared.read32 (ldmatrixRowAddr addr warp k g + BitVec.ofNat 32 (4 * t))
+
+-- executes one ldmatrix on the warp, for each lane writes 4 values into 4 dst registers
+-- one value from each matrix
+def stepLdmatrix (trans : Bool) (dst : Vector Reg32 4) (addr : Addr 32) (shared : SharedMem)
+    (before : WarpState) : WarpState :=
+  fun lane =>
+    let s0 := (before lane).set32 dst[0] (ldmatrixValue trans addr shared before lane 0)
+    let s1 := s0.set32 dst[1] (ldmatrixValue trans addr shared before lane 1)
+    let s2 := s1.set32 dst[2] (ldmatrixValue trans addr shared before lane 2)
+    s2.set32 dst[3] (ldmatrixValue trans addr shared before lane 3)
+
+-- creates the AsyncCopy for one lane that executes a cp.async
+def startCopy (dst : Addr 32) (src : Addr 64) (srcSize : Src32) (global : GlobalMem)
+    (s : LaneState) : AsyncCopy :=
+  AsyncCopy.start global (dst.read s.r32) (src.read s.r64) (srcSize.read s.r32)
+
+-- writes the copies of all 32 lanes into shared memory and gives the new shared memory
+-- used to write cp.async.wait_group
+def writeCopies (copies : Fin 32 → List AsyncCopy) (shared : SharedMem) : SharedMem :=
+  (List.finRange 32).foldl (fun m lane => (copies lane).foldl (fun m c => c.write m) m) shared
+
 -- executes one instruction on the warp, inputs state before and outputs state after
-def step (arith : Arith) (instr : Instr) (before : WarpState) : WarpState :=
+def step (arith : Arith) (instr : Instr) (before : State) : State :=
   -- applies for each lane independently
-  let perLane (f : LaneState → LaneState) : WarpState := fun lane => f (before lane)
+  let perLane (f : LaneState → LaneState) : State :=
+    { before with warp := fun lane => f (before.warp lane) }
   match instr with
   -- move
   | Instr.mov_u16 dst src => perLane fun s => s.set16 dst (src.read s.r16)
   | Instr.mov_b32 dst src => perLane fun s => s.set32 dst (src.read s.r32)
   | Instr.mov_u32 dst src => perLane fun s => s.set32 dst (src.read s)
+  | Instr.mov_b16 dst src => perLane fun s => s.set16 dst (src.read s.r16)
+  | Instr.mov_b32_pack dst src => perLane fun s => s.set32 dst (s.r16 src[1] ++ s.r16 src[0])
+  | Instr.mov_b32_unpack dst src => perLane fun s =>
+      let v := src.read s.r32
+      (s.set16 dst[0] (v.extractLsb' 0 16)).set16 dst[1] (v.extractLsb' 16 16)
+  | Instr.mov_b32_global_smem dst => perLane fun s => s.set32 dst 0
   -- integer arithmetic
   | Instr.add_s32 dst a b => perLane fun s => s.set32 dst (a.read s.r32 + b.read s.r32)
   | Instr.add_s64 dst a b => perLane fun s => s.set64 dst (a.read s.r64 + b.read s.r64)
@@ -89,22 +156,70 @@ def step (arith : Arith) (instr : Instr) (before : WarpState) : WarpState :=
       s.set64 dst (wide false (a.read s.r32) * wide false (b.read s.r32) + c.read s.r64)
   | Instr.mad_wide_s32 dst a b c => perLane fun s =>
       s.set64 dst (wide true (a.read s.r32) * wide true (b.read s.r32) + c.read s.r64)
+  | Instr.sub_s32 dst a b => perLane fun s => s.set32 dst (a.read s.r32 - b.read s.r32)
+  | Instr.mul_lo_s32 dst a b => perLane fun s => s.set32 dst (a.read s.r32 * b.read s.r32)
+  | Instr.mad_lo_s32 dst a b c => perLane fun s =>
+      s.set32 dst (a.read s.r32 * b.read s.r32 + c.read s.r32)
+  | Instr.mul_wide_s32 dst a b => perLane fun s =>
+      s.set64 dst (wide true (a.read s.r32) * wide true (b.read s.r32))
+  | Instr.div_s32 dst a b => perLane fun s => s.set32 dst ((a.read s.r32).sdiv (b.read s.r32))
+  | Instr.rem_s32 dst a b => perLane fun s => s.set32 dst ((a.read s.r32).srem (b.read s.r32))
+  | Instr.min_s32 dst a b => perLane fun s =>
+      s.set32 dst (if (a.read s.r32).slt (b.read s.r32) then a.read s.r32 else b.read s.r32)
+  | Instr.cvt_s64_s32 dst a => perLane fun s => s.set64 dst (wide true (a.read s.r32))
   -- bit operations
   | Instr.and_b32 dst a b => perLane fun s => s.set32 dst (a.read s.r32 &&& b.read s.r32)
   | Instr.or_b32 dst a b => perLane fun s => s.set32 dst (a.read s.r32 ||| b.read s.r32)
   | Instr.xor_b32 dst a b => perLane fun s => s.set32 dst (a.read s.r32 ^^^ b.read s.r32)
   | Instr.shl_b32 dst a b => perLane fun s => s.set32 dst (a.read s.r32 <<< (b.read s.r32).toNat)
+  | Instr.shl_b64 dst a b => perLane fun s => s.set64 dst (a.read s.r64 <<< (b.read s.r32).toNat)
+  | Instr.shr_s32 dst a b => perLane fun s =>
+      s.set32 dst ((a.read s.r32).sshiftRight (b.read s.r32).toNat)
+  | Instr.shr_u32 dst a b => perLane fun s => s.set32 dst (a.read s.r32 >>> (b.read s.r32).toNat)
   | Instr.bfe_u32 dst a pos len => perLane fun s =>
       s.set32 dst (bfe32 false (a.read s.r32) (pos.read s.r32) (len.read s.r32))
   | Instr.bfe_s32 dst a pos len => perLane fun s =>
       s.set32 dst (bfe32 true (a.read s.r32) (pos.read s.r32) (len.read s.r32))
   -- floating point
   | Instr.add_f32 dst a b => perLane fun s => s.set32 dst (arith.addF32 (a.read s.r32) (b.read s.r32))
+  | Instr.cvt_rn_f16_f32 dst a => perLane fun s => s.set16 dst (arith.cvtF16 (a.read s.r32))
   -- all lanes together
-  | Instr.mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 ops => stepMma arith.mma ops before
+  | Instr.mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 ops =>
+      { before with warp := stepMma arith.mma ops before.warp }
+  -- memory
+  | Instr.ld_shared_v4_b32 dst addr => perLane fun s =>
+      let a := addr.read s.r32
+      let s0 := s.set32 dst[0] (before.shared.read32 a)
+      let s1 := s0.set32 dst[1] (before.shared.read32 (a + 4))
+      let s2 := s1.set32 dst[2] (before.shared.read32 (a + 8))
+      s2.set32 dst[3] (before.shared.read32 (a + 12))
+  | Instr.st_shared_v4_b32 addr src =>
+      { before with
+        shared := storeWarp before.warp (fun s => addr.read s.r32) src before.shared }
+  | Instr.st_global_v4_b32 addr src =>
+      { before with
+        global := storeWarp before.warp (fun s => addr.read s.r64) src before.global }
+  | Instr.ldmatrix_sync_aligned_m8n8_x4_shared_b16 dst addr =>
+      { before with warp := stepLdmatrix false dst addr before.shared before.warp }
+  | Instr.ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 dst addr =>
+      { before with warp := stepLdmatrix true dst addr before.shared before.warp }
+  -- async copy
+  | Instr.cp_async_cg_shared_global dst src srcSize =>
+      { before with
+        async := fun lane =>
+          (before.async lane).add (startCopy dst src srcSize before.global (before.warp lane)) }
+  | Instr.cp_async_commit_group =>
+      { before with async := fun lane => (before.async lane).commit }
+  | Instr.cp_async_wait_group n =>
+      { before with
+        shared := writeCopies (fun lane => (before.async lane).done n) before.shared
+        async := fun lane => (before.async lane).wait n }
+  -- parameters
+  | Instr.ld_param_b32 dst param => perLane fun s => s.set32 dst (before.params.b32 param)
+  | Instr.ld_param_b64 dst param => perLane fun s => s.set64 dst (before.params.b64 param)
 
 -- executes a list of instructions in sequence, inputs start state, outputs state after last instruction
-def run (arith : Arith) (body : List Instr) (state : WarpState) : WarpState :=
+def run (arith : Arith) (body : List Instr) (state : State) : State :=
   match body with
   | [] => state
   | instr :: rest => run arith rest (step arith instr state)

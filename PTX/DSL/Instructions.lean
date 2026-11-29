@@ -28,6 +28,11 @@ instance : Coe SpecialReg MovSrc32 := ⟨MovSrc32.special⟩
 instance {n : Nat} : OfNat MovSrc32 n where
   ofNat := .src (.imm (BitVec.ofNat 32 n))
 
+-- address is value of base reg + offset
+structure Addr (w : Nat) where
+  base : Reg w
+  offset : BitVec w := 0
+
 -- registers for input/output of mma per thread
 structure MmaOperands where
   d : Vector Reg32 4 -- 128 / 32 f32
@@ -43,20 +48,49 @@ inductive Instr where
   | mov_u16 (dst : Reg16) (src : Src16)
   | mov_b32 (dst : Reg32) (src : Src32)
   | mov_u32 (dst : Reg32) (src : MovSrc32)
+  | mov_b16 (dst : Reg16) (src : Src16)
+  | mov_b32_pack (dst : Reg32) (src : Vector Reg16 2)
+  | mov_b32_unpack (dst : Vector Reg16 2) (src : Src32)
+  | mov_b32_global_smem (dst : Reg32)
   -- int arithmetic
   | add_s32 (dst : Reg32) (a b : Src32)
   | add_s64 (dst : Reg64) (a b : Src64)
   | mul_wide_u32 (dst : Reg64) (a b : Src32)
   | mad_wide_u32 (dst : Reg64) (a b : Src32) (c : Src64)
   | mad_wide_s32 (dst : Reg64) (a b : Src32) (c : Src64)
+  | sub_s32 (dst : Reg32) (a b : Src32)
+  | mul_lo_s32 (dst : Reg32) (a b : Src32)
+  | mad_lo_s32 (dst : Reg32) (a b c : Src32)
+  | mul_wide_s32 (dst : Reg64) (a b : Src32)
+  | div_s32 (dst : Reg32) (a b : Src32)
+  | rem_s32 (dst : Reg32) (a b : Src32)
+  | min_s32 (dst : Reg32) (a b : Src32)
+  | cvt_s64_s32 (dst : Reg64) (a : Src32)
   -- bit operations
   | and_b32 (dst : Reg32) (a b : Src32)
   | or_b32 (dst : Reg32) (a b : Src32)
   | xor_b32 (dst : Reg32) (a b : Src32)
   | shl_b32 (dst : Reg32) (a b : Src32)
+  | shl_b64 (dst : Reg64) (a : Src64) (b : Src32)
+  | shr_s32 (dst : Reg32) (a b : Src32)
+  | shr_u32 (dst : Reg32) (a b : Src32)
   | bfe_u32 (dst : Reg32) (a pos len : Src32)
   | bfe_s32 (dst : Reg32) (a pos len : Src32)
   -- floating point
   | add_f32 (dst : Reg32) (a b : Src32)
+  | cvt_rn_f16_f32 (dst : Reg16) (a : Src32) -- rounds 32 bit to 16 bit float
   -- matmul
   | mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 (ops : MmaOperands)
+  -- memory
+  | ld_shared_v4_b32 (dst : Vector Reg32 4) (addr : Addr 32)
+  | st_shared_v4_b32 (addr : Addr 32) (src : Vector Reg32 4)
+  | st_global_v4_b32 (addr : Addr 64) (src : Vector Reg32 4)
+  | ldmatrix_sync_aligned_m8n8_x4_shared_b16 (dst : Vector Reg32 4) (addr : Addr 32)
+  | ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 (dst : Vector Reg32 4) (addr : Addr 32)
+  -- async copy
+  | cp_async_cg_shared_global (dst : Addr 32) (src : Addr 64) (srcSize : Src32)
+  | cp_async_commit_group
+  | cp_async_wait_group (n : Nat)
+  -- parameters
+  | ld_param_b32 (dst : Reg32) (param : Nat)
+  | ld_param_b64 (dst : Reg64) (param : Nat)
