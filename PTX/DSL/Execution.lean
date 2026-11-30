@@ -83,11 +83,11 @@ def storeV4 {w : Nat} (mem : Mem w) (addr : BitVec w) (vals : Vector (BitVec 32)
   let m2 := m1.write32 (addr + 8) vals[2]
   m2.write32 (addr + 12) vals[3]
 
--- creates new mem, calls storeV4 for each of its 32 lanes
-def storeWarp {w : Nat} (warp : WarpState) (addrOf : LaneState → BitVec w)
+-- creates new mem, calls storeV4 for each of its lanes that are "active"
+def storeWarp {w : Nat} (active : Fin 32 → Bool) (warp : WarpState) (addrOf : LaneState → BitVec w)
     (src : Vector Reg32 4) (mem : Mem w) : Mem w :=
   (List.finRange 32).foldl
-    (fun m lane => storeV4 m (addrOf (warp lane)) (readRegs warp lane src)) mem
+    (fun m lane => if active lane then storeV4 m (addrOf (warp lane)) (readRegs warp lane src) else m) mem
 
 -- ldmatrix ... x4 loads 4 small matrices from shared memory
 -- each matrix has 8 rows and each row has 8 elements of 16 bits
@@ -131,11 +131,15 @@ def startCopy (dst : Addr 32) (src : Addr 64) (srcSize : Src32) (global : Global
 def writeCopies (copies : Fin 32 → List AsyncCopy) (shared : SharedMem) : SharedMem :=
   (List.finRange 32).foldl (fun m lane => (copies lane).foldl (fun m c => c.write m) m) shared
 
--- executes one instruction on the warp, inputs state before and outputs state after
-def step (arith : Arith) (instr : Instr) (before : State) : State :=
-  -- applies for each lane independently
+-- lanes that execute the instruction (active) get state after, else keep state before
+def onActive {α : Type} (active : Fin 32 → Bool) (before after : Fin 32 → α) : Fin 32 → α :=
+  fun lane => if active lane then after lane else before lane
+
+-- executes one instruction on the active lanes of the warp, inputs state before and outputs state after
+def stepActive (arith : Arith) (active : Fin 32 → Bool) (instr : Instr) (before : State) : State :=
+  -- applies for each active lane independently
   let perLane (f : LaneState → LaneState) : State :=
-    { before with warp := fun lane => f (before.warp lane) }
+    { before with warp := onActive active before.warp fun lane => f (before.warp lane) }
   match instr with
   -- move
   | Instr.mov_u16 dst src => perLane fun s => s.set16 dst (src.read s.r16)
@@ -185,7 +189,7 @@ def step (arith : Arith) (instr : Instr) (before : State) : State :=
   | Instr.cvt_rn_f16_f32 dst a => perLane fun s => s.set16 dst (arith.cvtF16 (a.read s.r32))
   -- all lanes together
   | Instr.mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 ops =>
-      { before with warp := stepMma arith.mma ops before.warp }
+      { before with warp := onActive active before.warp (stepMma arith.mma ops before.warp) }
   -- memory
   | Instr.ld_shared_v4_b32 dst addr => perLane fun s =>
       let a := addr.read s.r32
@@ -195,31 +199,100 @@ def step (arith : Arith) (instr : Instr) (before : State) : State :=
       s2.set32 dst[3] (before.shared.read32 (a + 12))
   | Instr.st_shared_v4_b32 addr src =>
       { before with
-        shared := storeWarp before.warp (fun s => addr.read s.r32) src before.shared }
+        shared := storeWarp active before.warp (fun s => addr.read s.r32) src before.shared }
   | Instr.st_global_v4_b32 addr src =>
       { before with
-        global := storeWarp before.warp (fun s => addr.read s.r64) src before.global }
+        global := storeWarp active before.warp (fun s => addr.read s.r64) src before.global }
   | Instr.ldmatrix_sync_aligned_m8n8_x4_shared_b16 dst addr =>
-      { before with warp := stepLdmatrix false dst addr before.shared before.warp }
+      { before with warp := onActive active before.warp (stepLdmatrix false dst addr before.shared before.warp) }
   | Instr.ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 dst addr =>
-      { before with warp := stepLdmatrix true dst addr before.shared before.warp }
+      { before with warp := onActive active before.warp (stepLdmatrix true dst addr before.shared before.warp) }
   -- async copy
   | Instr.cp_async_cg_shared_global dst src srcSize =>
       { before with
-        async := fun lane =>
+        async := onActive active before.async fun lane =>
           (before.async lane).add (startCopy dst src srcSize before.global (before.warp lane)) }
   | Instr.cp_async_commit_group =>
-      { before with async := fun lane => (before.async lane).commit }
+      { before with async := onActive active before.async fun lane => (before.async lane).commit }
   | Instr.cp_async_wait_group n =>
       { before with
-        shared := writeCopies (fun lane => (before.async lane).done n) before.shared
-        async := fun lane => (before.async lane).wait n }
+        shared := writeCopies (onActive active (fun _ => []) fun lane => (before.async lane).done n) before.shared
+        async := onActive active before.async fun lane => (before.async lane).wait n }
   -- parameters
   | Instr.ld_param_b32 dst param => perLane fun s => s.set32 dst (before.params.b32 param)
   | Instr.ld_param_b64 dst param => perLane fun s => s.set64 dst (before.params.b64 param)
+  -- predicates
+  | Instr.setp_lt_s32 dst a b => perLane fun s => s.setPred dst ((a.read s.r32).slt (b.read s.r32))
+  | Instr.setp_gt_s32 dst a b => perLane fun s => s.setPred dst ((b.read s.r32).slt (a.read s.r32))
+  | Instr.setp_ne_b32 dst a b => perLane fun s => s.setPred dst (a.read s.r32 != b.read s.r32)
+  | Instr.and_pred dst a b => perLane fun s => s.setPred dst (s.pred a && s.pred b)
+  | Instr.selp_b32 dst a b c => perLane fun s =>
+      s.set32 dst (if s.pred c then a.read s.r32 else b.read s.r32)
+  -- guard
+  | Instr.guard p instr =>
+      stepActive arith (fun lane => active lane && (before.warp lane).pred p) instr before
+  | Instr.guard_not p instr =>
+      stepActive arith (fun lane => active lane && !(before.warp lane).pred p) instr before
+  -- control flow
+  | Instr.label _ => before
+  | Instr.bra _ => before
+  | Instr.ret => before
+  | Instr.bar_sync _ => before
 
--- executes a list of instructions in sequence, inputs start state, outputs state after last instruction
-def run (arith : Arith) (body : List Instr) (state : State) : State :=
-  match body with
-  | [] => state
-  | instr :: rest => run arith rest (step arith instr state)
+-- executes one instruction on the warp, inputs state before and outputs after (all lanes active)
+def step (arith : Arith) (instr : Instr) (before : State) : State :=
+  stepActive arith (fun _ => true) instr before
+
+-- true if instr is "label" l
+def Instr.isLabel (l : Label) (instr : Instr) : Bool :=
+  match instr with
+  | Instr.label l' => l' = l
+  | _ => false
+
+-- position of l that bra jumps to
+def findLabel (kernel : List Instr) (l : Label) : Option Nat :=
+  kernel.findIdx? (Instr.isLabel l)
+
+-- instruction without guards
+def Instr.core (instr : Instr) : Instr :=
+  match instr with
+  | Instr.guard _ inner => inner.core
+  | Instr.guard_not _ inner => inner.core
+  | _ => instr
+
+-- active lanes where all guards of the instruction are true
+def Instr.lanes (instr : Instr) (warp : WarpState) (active : Fin 32 → Bool) : Fin 32 → Bool :=
+  match instr with
+  | Instr.guard p inner => inner.lanes warp fun lane => active lane && (warp lane).pred p
+  | Instr.guard_not p inner => inner.lanes warp fun lane => active lane && !(warp lane).pred p
+  | _ => active
+
+-- some true if all lanes active, some false if no lane active, none if lanes do not agree
+def agree (active : Fin 32 → Bool) : Option Bool :=
+  if (List.finRange 32).all active then some true
+  else if (List.finRange 32).all (fun lane => !active lane) then some false
+  else none
+
+inductive Control where
+  | next -- go to next instruction
+  | jump (target : Label) -- go to label (bra)
+  | stop -- end of kernel (ret)
+  | sync -- wait at barrier (bar.sync)
+
+-- provides Control for an instruction
+def Instr.control (instr : Instr) (warp : WarpState) : Option Control :=
+  match instr.core with
+  -- jump if all lanes take the branch, next if no lane takes it, else none
+  | Instr.bra target =>
+      (agree (instr.lanes warp fun _ => true)).map fun go =>
+        if go then Control.jump target else Control.next
+  -- stop if all lanes ret, next if no lane returns, else none
+  | Instr.ret =>
+      (agree (instr.lanes warp fun _ => true)).map fun go =>
+        if go then Control.stop else Control.next
+  -- sync if all lanes reach barrier, next if no lane reaches, else none
+  | Instr.bar_sync _ =>
+      (agree (instr.lanes warp fun _ => true)).map fun go =>
+        if go then Control.sync else Control.next
+  -- all instructions go next
+  | _ => some Control.next

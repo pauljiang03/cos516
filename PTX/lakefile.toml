@@ -1,15 +1,11 @@
 name = "PTX"
 version = "0.1.0"
-defaultTargets = ["GEMM", "DSL", "PTX"]
-
-[[lean_lib]]
-name = "GEMM"
-globs = ["GEMM.+"]
+defaultTargets = ["DSL", "Agent"] 
 
 [[lean_lib]]
 name = "DSL"
 globs = ["DSL.+"]
 
 [[lean_lib]]
-name = "PTX"
-roots = ["Properties", "Simple"]
+name = "Agent"
+globs = ["Agent.+"] 

@@ -42,6 +42,11 @@ structure MmaOperands where
   -- each d register is unique to each other
   dDistinct : d.toList.Nodup := by decide
 
+-- label ($L) position in kernel that branch jumps to
+structure Label where
+  id : Nat
+  deriving DecidableEq
+
 -- defines the set of PTX instructions supported
 inductive Instr where
   -- move
@@ -94,3 +99,17 @@ inductive Instr where
   -- parameters
   | ld_param_b32 (dst : Reg32) (param : Nat)
   | ld_param_b64 (dst : Reg64) (param : Nat)
+  -- predicates
+  | setp_lt_s32 (dst : PredReg) (a b : Src32)
+  | setp_gt_s32 (dst : PredReg) (a b : Src32)
+  | setp_ne_b32 (dst : PredReg) (a b : Src32)
+  | and_pred (dst : PredReg) (a b : PredReg)
+  | selp_b32 (dst : Reg32) (a b : Src32) (c : PredReg)
+  -- guard
+  | guard (p : PredReg) (instr : Instr)
+  | guard_not (p : PredReg) (instr : Instr)
+  -- control flow
+  | label (l : Label)
+  | bra (target : Label)
+  | ret
+  | bar_sync (barrier : Nat)

@@ -16,6 +16,11 @@ inductive SpecialReg where
   | ctaidX -- blockIdx.x
   deriving DecidableEq
 
+-- predicate register (%p), 1 bit
+structure PredReg where
+  id : Nat
+  deriving DecidableEq
+
 -- the values of all registers in a particular thread
 -- if all fields of a and b are equal, then a = b
 @[ext] structure LaneState where
@@ -23,6 +28,7 @@ inductive SpecialReg where
   r32 : Reg32 → BitVec 32
   r64 : Reg64 → BitVec 64
   special : SpecialReg → BitVec 32
+  pred : PredReg → Bool
 
 -- state of all threads in a warp
 abbrev WarpState := Fin 32 → LaneState
@@ -49,3 +55,7 @@ def LaneState.set32 (s : LaneState) (dst : Reg32) (v : BitVec 32) : LaneState :=
 
 def LaneState.set64 (s : LaneState) (dst : Reg64) (v : BitVec 64) : LaneState :=
   { s with r64 := fun r => if r = dst then v else s.r64 r }
+
+-- writes value to a predicate register of a thread
+def LaneState.setPred (s : LaneState) (dst : PredReg) (v : Bool) : LaneState :=
+  { s with pred := fun r => if r = dst then v else s.pred r }
