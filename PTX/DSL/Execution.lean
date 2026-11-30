@@ -294,5 +294,12 @@ def Instr.control (instr : Instr) (warp : WarpState) : Option Control :=
   | Instr.bar_sync _ =>
       (agree (instr.lanes warp fun _ => true)).map fun go =>
         if go then Control.sync else Control.next
+  -- next if all lanes executes or no lane executes, else none (mma and ldmatrix)
+  | Instr.mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 _ =>
+      (agree (instr.lanes warp fun _ => true)).map fun _ => Control.next
+  | Instr.ldmatrix_sync_aligned_m8n8_x4_shared_b16 _ _ =>
+      (agree (instr.lanes warp fun _ => true)).map fun _ => Control.next
+  | Instr.ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 _ _ =>
+      (agree (instr.lanes warp fun _ => true)).map fun _ => Control.next
   -- all instructions go next
   | _ => some Control.next
