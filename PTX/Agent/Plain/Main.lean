@@ -1,6 +1,6 @@
-import Agent.Spec
-import Agent.KernelB
-import Agent.Helper
+import Agent.Plain.Spec
+import Agent.Plain.KernelB
+import Agent.Plain.Helper
 
 theorem plainGemm_terminates : TerminatesA := by
   --- AGENT

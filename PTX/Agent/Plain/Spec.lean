@@ -1,5 +1,5 @@
 import DSL.Block
-import Agent.KernelA
+import Agent.Plain.KernelA
 
 -- kernel A terminates for any input, any number of warps, and any floating point behavior
 def TerminatesA : Prop :=
@@ -11,6 +11,6 @@ def TerminatesB (kernelB : List Instr) : Prop :=
 
 -- kernel A and kernel B are equivalent for any number of warps
 -- for any input, A terminates if and only if B terminates
--- kernel A and kernel B have the same final global memory
+-- kernel A and kernel B have the same set of final global memories
 def Equivalent (kernelB : List Instr) : Prop :=
   ∀ (n : Nat), blockEquiv n plainGemm kernelB

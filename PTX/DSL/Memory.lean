@@ -26,6 +26,10 @@ def Mem.write32 {w : Nat} (m : Mem w) (addr : BitVec w) (v : BitVec 32) : Mem w 
   let m2 := m1.write8 (addr + 2) (v.extractLsb' 16 8)
   m2.write8 (addr + 3) (v.extractLsb' 24 8)
 
+-- creates new mem, write 16 bit value into memory (2 bytes, addr to addr + 1)
+def Mem.write16 {w : Nat} (m : Mem w) (addr : BitVec w) (v : BitVec 16) : Mem w :=
+  (m.write8 addr (v.extractLsb' 0 8)).write8 (addr + 1) (v.extractLsb' 8 8)
+
 -- 16 bytes and the shared mem address that they are to be written to
 structure AsyncCopy where
   dst : BitVec 32

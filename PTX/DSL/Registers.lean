@@ -14,6 +14,8 @@ abbrev Reg64 := Reg 64
 inductive SpecialReg where
   | tidX -- threadIdx.x
   | ctaidX -- blockIdx.x
+  | ctaidY -- blockIdx.y
+  | ctaidZ -- blockIdx.z
   deriving DecidableEq
 
 -- predicate register (%p), 1 bit

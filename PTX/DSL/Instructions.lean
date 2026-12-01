@@ -71,6 +71,8 @@ inductive Instr where
   | rem_s32 (dst : Reg32) (a b : Src32)
   | min_s32 (dst : Reg32) (a b : Src32)
   | cvt_s64_s32 (dst : Reg64) (a : Src32)
+  | cvt_u64_u32 (dst : Reg64) (a : Src32)
+  | mul_hi_s32 (dst : Reg32) (a b : Src32)
   -- bit operations
   | and_b32 (dst : Reg32) (a b : Src32)
   | or_b32 (dst : Reg32) (a b : Src32)
@@ -84,6 +86,14 @@ inductive Instr where
   -- floating point
   | add_f32 (dst : Reg32) (a b : Src32)
   | cvt_rn_f16_f32 (dst : Reg16) (a : Src32) -- rounds 32 bit to 16 bit float
+  | sub_f32 (dst : Reg32) (a b : Src32)
+  | mul_f32 (dst : Reg32) (a b : Src32)
+  | max_f32 (dst : Reg32) (a b : Src32)
+  | div_full_f32 (dst : Reg32) (a b : Src32)
+  | fma_rn_f32 (dst : Reg32) (a b c : Src32)
+  | ex2_approx_ftz_f32 (dst : Reg32) (a : Src32)
+  | cvt_f32_f16 (dst : Reg32) (a : Src16)
+  | cvt_rn_f16x2_f32 (dst : Reg32) (a b : Src32)
   -- matmul
   | mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 (ops : MmaOperands)
   -- memory
@@ -92,6 +102,16 @@ inductive Instr where
   | st_global_v4_b32 (addr : Addr 64) (src : Vector Reg32 4)
   | ldmatrix_sync_aligned_m8n8_x4_shared_b16 (dst : Vector Reg32 4) (addr : Addr 32)
   | ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 (dst : Vector Reg32 4) (addr : Addr 32)
+  | atom_global_gpu_acq_rel_add_noftz_f16x2 (dst : Reg32) (addr : Addr 64) (src : Src32)
+  | ld_global_b16 (dst : Reg16) (addr : Addr 64)
+  | ld_global_b32 (dst : Reg32) (addr : Addr 64)
+  | ld_global_v4_b32 (dst : Vector Reg32 4) (addr : Addr 64)
+  | ld_shared_v2_b32 (dst : Vector Reg32 2) (addr : Addr 32)
+  | st_shared_b32 (addr : Addr 32) (src : Src32)
+  | st_shared_v2_b32 (addr : Addr 32) (src : Vector Reg32 2)
+  | st_shared_v4_b16 (addr : Addr 32) (src : Vector Reg16 4)
+  -- warp shuffle (lane reads register of different lane)
+  | shfl_sync_bfly_b32 (dst : Reg32) (a b c mask : Src32)
   -- async copy
   | cp_async_cg_shared_global (dst : Addr 32) (src : Addr 64) (srcSize : Src32)
   | cp_async_commit_group
@@ -103,6 +123,7 @@ inductive Instr where
   | setp_lt_s32 (dst : PredReg) (a b : Src32)
   | setp_gt_s32 (dst : PredReg) (a b : Src32)
   | setp_ne_b32 (dst : PredReg) (a b : Src32)
+  | setp_eq_b32 (dst : PredReg) (a b : Src32)
   | and_pred (dst : PredReg) (a b : PredReg)
   | selp_b32 (dst : Reg32) (a b : Src32) (c : PredReg)
   -- guard
@@ -111,5 +132,6 @@ inductive Instr where
   -- control flow
   | label (l : Label)
   | bra (target : Label)
+  | bra_uni (target : Label)
   | ret
   | bar_sync (barrier : Nat)

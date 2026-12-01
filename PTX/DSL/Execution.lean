@@ -59,10 +59,30 @@ structure Arith where
   mma : MmaFunc
   addRound : BitVec 32 → BitVec 32 → BitVec 32
   cvtF16 : BitVec 32 → BitVec 16
+  addRound16 : BitVec 16 → BitVec 16 → BitVec 16
+  subF32 : BitVec 32 → BitVec 32 → BitVec 32
+  mulF32 : BitVec 32 → BitVec 32 → BitVec 32
+  maxF32 : BitVec 32 → BitVec 32 → BitVec 32
+  divF32 : BitVec 32 → BitVec 32 → BitVec 32
+  fmaF32 : BitVec 32 → BitVec 32 → BitVec 32 → BitVec 32
+  ex2F32 : BitVec 32 → BitVec 32
+  cvtF32 : BitVec 16 → BitVec 32
 
 -- symbolic add, fix order to simulate commutativity
 def Arith.addF32 (arith : Arith) (x y : BitVec 32) : BitVec 32 :=
   if x.toNat ≤ y.toNat then arith.addRound x y else arith.addRound y x
+
+-- symbolic add, fix order to simulate commutativity
+def Arith.addF16 (arith : Arith) (x y : BitVec 16) : BitVec 16 :=
+  if x.toNat ≤ y.toNat then arith.addRound16 x y else arith.addRound16 y x
+
+-- adds two f16x2 values, upper together and lower together
+-- x = [ x_upper | x_lower ]
+-- y = [ y_upper | y_lower ]
+-- result = [ x_upper + y_upper | x_lower + y_lower ]
+def Arith.addF16x2 (arith : Arith) (x y : BitVec 32) : BitVec 32 :=
+  arith.addF16 (x.extractLsb' 16 16) (y.extractLsb' 16 16) ++
+    arith.addF16 (x.extractLsb' 0 16) (y.extractLsb' 0 16)
 
 -- executes mma, writes outputs to the 4 registers of d in each lane
 def stepMma (mma : MmaFunc) (ops : MmaOperands) (before : WarpState) : WarpState :=
@@ -88,6 +108,42 @@ def storeWarp {w : Nat} (active : Fin 32 → Bool) (warp : WarpState) (addrOf : 
     (src : Vector Reg32 4) (mem : Mem w) : Mem w :=
   (List.finRange 32).foldl
     (fun m lane => if active lane then storeV4 m (addrOf (warp lane)) (readRegs warp lane src) else m) mem
+
+-- atomic add (read, add, write at once) for one warp, each active lane adds src into global memory at its address
+-- dst of the lane gets the value that was in memory before its add
+def atomAddWarp (arith : Arith) (active : Fin 32 → Bool) (dst : Reg32) (addr : Addr 64) (src : Src32)
+    (before : WarpState) (mem : GlobalMem) : WarpState × GlobalMem :=
+  (List.finRange 32).foldl
+    (fun acc lane =>
+      if active lane then
+        let a := addr.read (before lane).r64
+        let old := acc.2.read32 a
+        (fun l => if l = lane then (acc.1 l).set32 dst old else acc.1 l,
+          acc.2.write32 a (arith.addF16x2 old (src.read (before lane).r32)))
+      else acc)
+    (before, mem)
+
+-- creates new mem, calls "write" for each of its active lanes
+def storeLanes {w : Nat} (active : Fin 32 → Bool) (warp : WarpState)
+    (write : LaneState → Mem w → Mem w) (mem : Mem w) : Mem w :=
+  (List.finRange 32).foldl (fun m lane => if active lane then write (warp lane) m else m) mem
+
+-- gives number of the lane that a lane reads from in shfl.sync.bfly
+def shflBflyLane (lane : Fin 32) (b c : BitVec 32) : Fin 32 :=
+  let l := BitVec.ofNat 5 lane.val
+  let bval := b.extractLsb' 0 5
+  let cval := c.extractLsb' 0 5
+  let segmask := c.extractLsb' 8 5
+  let maxLane := (l &&& segmask) ||| (cval &&& ~~~segmask)
+  let j := l ^^^ bval
+  if j ≤ maxLane then Fin.ofNat 32 j.toNat else lane
+
+-- executes the shuffle for one warp
+-- for each lane, find the lane to read from, read a there, and writes that value into lane's own dst
+def stepShflBfly (dst : Reg32) (a b c : Src32) (before : WarpState) : WarpState :=
+  fun lane =>
+    let s := before lane
+    s.set32 dst (a.read (before (shflBflyLane lane (b.read s.r32) (c.read s.r32))).r32)
 
 -- ldmatrix ... x4 loads 4 small matrices from shared memory
 -- each matrix has 8 rows and each row has 8 elements of 16 bits
@@ -171,6 +227,9 @@ def stepActive (arith : Arith) (active : Fin 32 → Bool) (instr : Instr) (befor
   | Instr.min_s32 dst a b => perLane fun s =>
       s.set32 dst (if (a.read s.r32).slt (b.read s.r32) then a.read s.r32 else b.read s.r32)
   | Instr.cvt_s64_s32 dst a => perLane fun s => s.set64 dst (wide true (a.read s.r32))
+  | Instr.cvt_u64_u32 dst a => perLane fun s => s.set64 dst (wide false (a.read s.r32))
+  | Instr.mul_hi_s32 dst a b => perLane fun s =>
+      s.set32 dst ((wide true (a.read s.r32) * wide true (b.read s.r32)).extractLsb' 32 32)
   -- bit operations
   | Instr.and_b32 dst a b => perLane fun s => s.set32 dst (a.read s.r32 &&& b.read s.r32)
   | Instr.or_b32 dst a b => perLane fun s => s.set32 dst (a.read s.r32 ||| b.read s.r32)
@@ -187,6 +246,16 @@ def stepActive (arith : Arith) (active : Fin 32 → Bool) (instr : Instr) (befor
   -- floating point
   | Instr.add_f32 dst a b => perLane fun s => s.set32 dst (arith.addF32 (a.read s.r32) (b.read s.r32))
   | Instr.cvt_rn_f16_f32 dst a => perLane fun s => s.set16 dst (arith.cvtF16 (a.read s.r32))
+  | Instr.sub_f32 dst a b => perLane fun s => s.set32 dst (arith.subF32 (a.read s.r32) (b.read s.r32))
+  | Instr.mul_f32 dst a b => perLane fun s => s.set32 dst (arith.mulF32 (a.read s.r32) (b.read s.r32))
+  | Instr.max_f32 dst a b => perLane fun s => s.set32 dst (arith.maxF32 (a.read s.r32) (b.read s.r32))
+  | Instr.div_full_f32 dst a b => perLane fun s => s.set32 dst (arith.divF32 (a.read s.r32) (b.read s.r32))
+  | Instr.fma_rn_f32 dst a b c => perLane fun s =>
+      s.set32 dst (arith.fmaF32 (a.read s.r32) (b.read s.r32) (c.read s.r32))
+  | Instr.ex2_approx_ftz_f32 dst a => perLane fun s => s.set32 dst (arith.ex2F32 (a.read s.r32))
+  | Instr.cvt_f32_f16 dst a => perLane fun s => s.set32 dst (arith.cvtF32 (a.read s.r16))
+  | Instr.cvt_rn_f16x2_f32 dst a b => perLane fun s =>
+      s.set32 dst (arith.cvtF16 (a.read s.r32) ++ arith.cvtF16 (b.read s.r32))
   -- all lanes together
   | Instr.mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 ops =>
       { before with warp := onActive active before.warp (stepMma arith.mma ops before.warp) }
@@ -207,6 +276,42 @@ def stepActive (arith : Arith) (active : Fin 32 → Bool) (instr : Instr) (befor
       { before with warp := onActive active before.warp (stepLdmatrix false dst addr before.shared before.warp) }
   | Instr.ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 dst addr =>
       { before with warp := onActive active before.warp (stepLdmatrix true dst addr before.shared before.warp) }
+  | Instr.atom_global_gpu_acq_rel_add_noftz_f16x2 dst addr src =>
+      let r := atomAddWarp arith active dst addr src before.warp before.global
+      { before with warp := r.1, global := r.2 }
+  | Instr.ld_global_b16 dst addr => perLane fun s => s.set16 dst (before.global.read16 (addr.read s.r64))
+  | Instr.ld_global_b32 dst addr => perLane fun s => s.set32 dst (before.global.read32 (addr.read s.r64))
+  | Instr.ld_global_v4_b32 dst addr => perLane fun s =>
+      let a := addr.read s.r64
+      let s0 := s.set32 dst[0] (before.global.read32 a)
+      let s1 := s0.set32 dst[1] (before.global.read32 (a + 4))
+      let s2 := s1.set32 dst[2] (before.global.read32 (a + 8))
+      s2.set32 dst[3] (before.global.read32 (a + 12))
+  | Instr.ld_shared_v2_b32 dst addr => perLane fun s =>
+      let a := addr.read s.r32
+      (s.set32 dst[0] (before.shared.read32 a)).set32 dst[1] (before.shared.read32 (a + 4))
+  | Instr.st_shared_b32 addr src =>
+      { before with
+        shared := storeLanes active before.warp
+          (fun s m => m.write32 (addr.read s.r32) (src.read s.r32)) before.shared }
+  | Instr.st_shared_v2_b32 addr src =>
+      { before with
+        shared := storeLanes active before.warp
+          (fun s m => (m.write32 (addr.read s.r32) (s.r32 src[0])).write32 (addr.read s.r32 + 4) (s.r32 src[1]))
+          before.shared }
+  | Instr.st_shared_v4_b16 addr src =>
+      { before with
+        shared := storeLanes active before.warp
+          (fun s m =>
+            let a := addr.read s.r32
+            let m0 := m.write16 a (s.r16 src[0])
+            let m1 := m0.write16 (a + 2) (s.r16 src[1])
+            let m2 := m1.write16 (a + 4) (s.r16 src[2])
+            m2.write16 (a + 6) (s.r16 src[3]))
+          before.shared }
+  -- warp shuffle
+  | Instr.shfl_sync_bfly_b32 dst a b c _ =>
+      { before with warp := onActive active before.warp (stepShflBfly dst a b c before.warp) }
   -- async copy
   | Instr.cp_async_cg_shared_global dst src srcSize =>
       { before with
@@ -225,6 +330,7 @@ def stepActive (arith : Arith) (active : Fin 32 → Bool) (instr : Instr) (befor
   | Instr.setp_lt_s32 dst a b => perLane fun s => s.setPred dst ((a.read s.r32).slt (b.read s.r32))
   | Instr.setp_gt_s32 dst a b => perLane fun s => s.setPred dst ((b.read s.r32).slt (a.read s.r32))
   | Instr.setp_ne_b32 dst a b => perLane fun s => s.setPred dst (a.read s.r32 != b.read s.r32)
+  | Instr.setp_eq_b32 dst a b => perLane fun s => s.setPred dst (a.read s.r32 == b.read s.r32)
   | Instr.and_pred dst a b => perLane fun s => s.setPred dst (s.pred a && s.pred b)
   | Instr.selp_b32 dst a b c => perLane fun s =>
       s.set32 dst (if s.pred c then a.read s.r32 else b.read s.r32)
@@ -236,6 +342,7 @@ def stepActive (arith : Arith) (active : Fin 32 → Bool) (instr : Instr) (befor
   -- control flow
   | Instr.label _ => before
   | Instr.bra _ => before
+  | Instr.bra_uni _ => before
   | Instr.ret => before
   | Instr.bar_sync _ => before
 
@@ -286,6 +393,10 @@ def Instr.control (instr : Instr) (warp : WarpState) : Option Control :=
   | Instr.bra target =>
       (agree (instr.lanes warp fun _ => true)).map fun go =>
         if go then Control.jump target else Control.next
+  -- same as bra (only for 1:1 with PTX)
+  | Instr.bra_uni target =>
+      (agree (instr.lanes warp fun _ => true)).map fun go =>
+        if go then Control.jump target else Control.next
   -- stop if all lanes ret, next if no lane returns, else none
   | Instr.ret =>
       (agree (instr.lanes warp fun _ => true)).map fun go =>
@@ -301,5 +412,13 @@ def Instr.control (instr : Instr) (warp : WarpState) : Option Control :=
       (agree (instr.lanes warp fun _ => true)).map fun _ => Control.next
   | Instr.ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 _ _ =>
       (agree (instr.lanes warp fun _ => true)).map fun _ => Control.next
+  -- next if all lanes execute (and mask is all 1s), next if no lane executes, else none
+  | Instr.shfl_sync_bfly_b32 _ _ _ _ mask =>
+      match agree (instr.lanes warp fun _ => true) with
+      | some true =>
+          if (List.finRange 32).all fun lane => mask.read (warp lane).r32 == BitVec.allOnes 32
+          then some Control.next else none
+      | some false => some Control.next
+      | none => none
   -- all instructions go next
   | _ => some Control.next

@@ -1,5 +1,5 @@
-import Agent.Spec
-import Agent.KernelB
+import Agent.Plain.Spec
+import Agent.Plain.KernelB
 
 --- AGENT
 set_option autoImplicit false
@@ -52,17 +52,35 @@ def Instr.wr32 (r : Reg32) : Instr → Bool
   | ld_shared_v4_b32 dst _ | ldmatrix_sync_aligned_m8n8_x4_shared_b16 dst _
   | ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 dst _ =>
       r == dst[0] || r == dst[1] || r == dst[2] || r == dst[3]
+  | atom_global_gpu_acq_rel_add_noftz_f16x2 _ _ _ | cvt_u64_u32 _ _ | mul_hi_s32 _ _ _
+  | sub_f32 _ _ _ | mul_f32 _ _ _ | max_f32 _ _ _ | div_full_f32 _ _ _ | fma_rn_f32 _ _ _ _
+  | ex2_approx_ftz_f32 _ _ | cvt_f32_f16 _ _ | cvt_rn_f16x2_f32 _ _ _ | ld_global_b16 _ _
+  | ld_global_b32 _ _ | ld_global_v4_b32 _ _ | ld_shared_v2_b32 _ _ | st_shared_b32 _ _
+  | st_shared_v2_b32 _ _ | st_shared_v4_b16 _ _ | shfl_sync_bfly_b32 _ _ _ _ _ | setp_eq_b32 _ _ _
+  | bra_uni _ => true
   | guard _ i | guard_not _ i => i.wr32 r
   | _ => false
 
 def Instr.wr16 (r : Reg16) : Instr → Bool
   | mov_u16 d _ | mov_b16 d _ | cvt_rn_f16_f32 d _ => r == d
   | mov_b32_unpack dst _ => r == dst[0] || r == dst[1]
+  | atom_global_gpu_acq_rel_add_noftz_f16x2 _ _ _ | cvt_u64_u32 _ _ | mul_hi_s32 _ _ _
+  | sub_f32 _ _ _ | mul_f32 _ _ _ | max_f32 _ _ _ | div_full_f32 _ _ _ | fma_rn_f32 _ _ _ _
+  | ex2_approx_ftz_f32 _ _ | cvt_f32_f16 _ _ | cvt_rn_f16x2_f32 _ _ _ | ld_global_b16 _ _
+  | ld_global_b32 _ _ | ld_global_v4_b32 _ _ | ld_shared_v2_b32 _ _ | st_shared_b32 _ _
+  | st_shared_v2_b32 _ _ | st_shared_v4_b16 _ _ | shfl_sync_bfly_b32 _ _ _ _ _ | setp_eq_b32 _ _ _
+  | bra_uni _ => true
   | guard _ i | guard_not _ i => i.wr16 r
   | _ => false
 
 def Instr.wrP (p : PredReg) : Instr → Bool
   | setp_lt_s32 d _ _ | setp_gt_s32 d _ _ | setp_ne_b32 d _ _ | and_pred d _ _ => p == d
+  | atom_global_gpu_acq_rel_add_noftz_f16x2 _ _ _ | cvt_u64_u32 _ _ | mul_hi_s32 _ _ _
+  | sub_f32 _ _ _ | mul_f32 _ _ _ | max_f32 _ _ _ | div_full_f32 _ _ _ | fma_rn_f32 _ _ _ _
+  | ex2_approx_ftz_f32 _ _ | cvt_f32_f16 _ _ | cvt_rn_f16x2_f32 _ _ _ | ld_global_b16 _ _
+  | ld_global_b32 _ _ | ld_global_v4_b32 _ _ | ld_shared_v2_b32 _ _ | st_shared_b32 _ _
+  | st_shared_v2_b32 _ _ | st_shared_v4_b16 _ _ | shfl_sync_bfly_b32 _ _ _ _ _ | setp_eq_b32 _ _ _
+  | bra_uni _ => true
   | guard _ i | guard_not _ i => i.wrP p
   | _ => false
 
@@ -170,7 +188,7 @@ theorem lanes_unguarded (i : Instr) (w : WarpState) (act : Fin 32 → Bool)
 
 def Instr.plain (i : Instr) : Bool :=
   match i.core with
-  | bra _ | ret | bar_sync _ => false
+  | bra _ | bra_uni _ | ret | bar_sync _ | shfl_sync_bfly_b32 _ _ _ _ _ => false
   | mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 _
   | ldmatrix_sync_aligned_m8n8_x4_shared_b16 _ _
   | ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 _ _ => i.unguarded
@@ -190,9 +208,11 @@ theorem control_plain (i : Instr) (w : WarpState) (h : i.plain = true) :
   · simp_all
   · simp_all
   · simp_all
+  · simp_all
   · next hc => rw [hc] at h; rw [lanes_unguarded i w _ h, hag]; rfl
   · next hc => rw [hc] at h; rw [lanes_unguarded i w _ h, hag]; rfl
   · next hc => rw [hc] at h; rw [lanes_unguarded i w _ h, hag]; rfl
+  · simp_all
   · rfl
 
 theorem control_sync_isBar (i : Instr) (w : WarpState) (h : i.control w = some Control.sync) :
@@ -206,20 +226,30 @@ theorem control_sync_isBar (i : Instr) (w : WarpState) (h : i.control w = some C
   · cases hx : agree (i.lanes w fun _ => true) with
     | none => simp [hx] at h
     | some b => cases b <;> simp [hx] at h
+  · cases hx : agree (i.lanes w fun _ => true) with
+    | none => simp [hx] at h
+    | some b => cases b <;> simp [hx] at h
   · simp_all
   · cases hx : agree (i.lanes w fun _ => true) <;> simp [hx] at h
   · cases hx : agree (i.lanes w fun _ => true) <;> simp [hx] at h
   · cases hx : agree (i.lanes w fun _ => true) <;> simp [hx] at h
+  · cases hx : agree (i.lanes w fun _ => true) with
+    | none => simp [hx] at h
+    | some b => cases b <;> simp [hx] at h <;> split at h <;> simp at h
   · simp at h
 
 theorem control_jump_core (i : Instr) (w : WarpState) (t : Label)
-    (h : i.control w = some (Control.jump t)) : i.core = bra t := by
+    (h : i.control w = some (Control.jump t)) : i.core = bra t ∨ i.core = bra_uni t := by
   unfold Instr.control at h
   split at h
   · next t' ht =>
     cases hx : agree (i.lanes w fun _ => true) with
     | none => simp [hx] at h
-    | some b => cases b <;> simp [hx] at h; rw [ht, h]
+    | some b => cases b <;> simp [hx] at h; left; rw [ht, h]
+  · next t' ht =>
+    cases hx : agree (i.lanes w fun _ => true) with
+    | none => simp [hx] at h
+    | some b => cases b <;> simp [hx] at h; right; rw [ht, h]
   · cases hx : agree (i.lanes w fun _ => true) with
     | none => simp [hx] at h
     | some b => cases b <;> simp [hx] at h
@@ -229,6 +259,9 @@ theorem control_jump_core (i : Instr) (w : WarpState) (t : Label)
   · cases hx : agree (i.lanes w fun _ => true) <;> simp [hx] at h
   · cases hx : agree (i.lanes w fun _ => true) <;> simp [hx] at h
   · cases hx : agree (i.lanes w fun _ => true) <;> simp [hx] at h
+  · cases hx : agree (i.lanes w fun _ => true) with
+    | none => simp [hx] at h
+    | some b => cases b <;> simp [hx] at h <;> split at h <;> simp at h
   · simp at h
 
 theorem lanes_congr (i : Instr) : ∀ (w1 w2 : WarpState) (act : Fin 32 → Bool),
@@ -238,10 +271,17 @@ theorem lanes_congr (i : Instr) : ∀ (w1 w2 : WarpState) (act : Fin 32 → Bool
   | guard_not p i ih => intro w1 w2 act h; simp only [Instr.lanes, h]; exact ih _ _ _ h
   | _ => intro w1 w2 act _; rfl
 
-theorem control_congr (i : Instr) (w1 w2 : WarpState) (h : ∀ l, (w1 l).pred = (w2 l).pred) :
-    i.control w1 = i.control w2 := by
+def Instr.noShfl (i : Instr) : Bool :=
+  match i.core with
+  | shfl_sync_bfly_b32 _ _ _ _ _ => false
+  | _ => true
+
+theorem control_congr (i : Instr) (w1 w2 : WarpState) (h : ∀ l, (w1 l).pred = (w2 l).pred)
+    (hn : i.noShfl = true) : i.control w1 = i.control w2 := by
   unfold Instr.control
   rw [lanes_congr i w1 w2 _ h]
+  unfold Instr.noShfl at hn
+  split <;> first | rfl | simp_all
 
 theorem agree_true : agree (fun _ => true) = some true := by decide
 theorem agree_false : agree (fun _ => false) = some false := by decide
@@ -1664,6 +1704,12 @@ def Instr.safe (e16 : Reg16 → Bool) (e32 : Reg32 → Bool) : Instr → Bool
   | st_shared_v4_b32 addr src => !e32 addr.base && vok e32 src
   | st_global_v4_b32 _ src => vok e32 src
   | cp_async_cg_shared_global dst _ sz => !e32 dst.base && sz.ok e32
+  | atom_global_gpu_acq_rel_add_noftz_f16x2 _ _ _ | cvt_u64_u32 _ _ | mul_hi_s32 _ _ _
+  | sub_f32 _ _ _ | mul_f32 _ _ _ | max_f32 _ _ _ | div_full_f32 _ _ _ | fma_rn_f32 _ _ _ _
+  | ex2_approx_ftz_f32 _ _ | cvt_f32_f16 _ _ | cvt_rn_f16x2_f32 _ _ _ | ld_global_b16 _ _
+  | ld_global_b32 _ _ | ld_global_v4_b32 _ _ | ld_shared_v2_b32 _ _ | st_shared_b32 _ _
+  | st_shared_v2_b32 _ _ | st_shared_v4_b16 _ _ | shfl_sync_bfly_b32 _ _ _ _ _ | setp_eq_b32 _ _ _
+  | bra_uni _ => false
   | guard _ i | guard_not _ i => i.safe e16 e32
   | _ => true
 
@@ -1790,9 +1836,24 @@ theorem stepActive_congr (ar : Arith) (i : Instr) : ∀ (act : Fin 32 → Bool) 
     refine StEq.onAct h (fun l => ?_)
     have hl := h.lane l
     exact LaneEq.set32 hl (by rw [hl.r16 _ hs.1, hl.r16 _ hs.2])
+  | atom_global_gpu_acq_rel_add_noftz_f16x2 _ _ _ | cvt_u64_u32 _ _ | mul_hi_s32 _ _ _
+  | sub_f32 _ _ _ | mul_f32 _ _ _ | max_f32 _ _ _ | div_full_f32 _ _ _ | fma_rn_f32 _ _ _ _
+  | ex2_approx_ftz_f32 _ _ | cvt_f32_f16 _ _ | cvt_rn_f16x2_f32 _ _ _ | ld_global_b16 _ _
+  | ld_global_b32 _ _ | ld_global_v4_b32 _ _ | ld_shared_v2_b32 _ _ | st_shared_b32 _ _
+  | st_shared_v2_b32 _ _ | st_shared_v4_b16 _ _ | shfl_sync_bfly_b32 _ _ _ _ _ | setp_eq_b32 _ _ _
+  | bra_uni _ =>
+    intro act s t hs h; simp [Instr.safe] at hs
   | _ => intro act s t hs h; pl_tac h hs
 
 end Congr
+
+theorem safe_core_ne_bra_uni (e16 : Reg16 → Bool) (e32 : Reg32 → Bool) (i : Instr) (t : Label)
+    (h : i.safe e16 e32 = true) : i.core ≠ bra_uni t := by
+  induction i with
+  | guard p i ih => simp only [Instr.safe] at h; simp only [Instr.core]; exact ih h
+  | guard_not p i ih => simp only [Instr.safe] at h; simp only [Instr.core]; exact ih h
+  | bra_uni _ => simp [Instr.safe] at h
+  | _ => simp [Instr.core]
 
 /-! # Part 5: kernel B is kernel A with some instructions removed and some changed -/
 
@@ -2386,6 +2447,12 @@ def chk (a : Nat) (i : Instr) : Bool :=
 
 theorem chk_all : allIdx chk 0 plainGemm = true := by decide +kernel
 
+theorem noShfl_all : allIdx (fun _ i => i.noShfl) 0 plainGemm = true := by decide +kernel
+
+theorem noShfl_get {a : Nat} {i : Instr} (h : plainGemm[a]? = some i) : i.noShfl = true := by
+  have := allIdx_get plainGemm 0 noShfl_all a i h
+  simpa using this
+
 theorem chk_get {a : Nat} {i : Instr} (h : plainGemm[a]? = some i) : chk a i = true := by
   have := allIdx_get plainGemm 0 chk_all a i h
   simpa using this
@@ -2434,7 +2501,7 @@ theorem sim_step (ar : Arith) (a : Nat) (sA sB : State) (pA : Pos) (sA' : State)
   obtain ⟨i, hk, hcase⟩ := warpStep_cases hw
   have hc := chk_get hk
   have hpred : ∀ l, (sA.warp l).pred = (sB.warp l).pred := fun l => (hR.eq.lane l).pred
-  have hctl : i.control sA.warp = i.control sB.warp := control_congr i _ _ hpred
+  have hctl : i.control sA.warp = i.control sB.warp := control_congr i _ _ hpred (noShfl_get hk)
   unfold chk at hc
   cases hkind : kind a with
   | gen =>
@@ -2457,7 +2524,8 @@ theorem sim_step (ar : Arith) (a : Nat) (sA sB : State) (pA : Pos) (sA' : State)
       · rw [h1] at h'; cases h'
       · exact h1.1
       · rw [wait6_not_bar h1] at hbar; cases hbar
-    · obtain ⟨hfB, hcp, hasy'⟩ := jumpOK_use hjump (control_jump_core i _ t hctlA) hf
+    · obtain ⟨hfB, hcp, hasy'⟩ := jumpOK_use hjump
+        ((control_jump_core i _ t hctlA).resolve_right (safe_core_ne_bra_uni _ _ i t hsafe)) hf
       exact ⟨sB, warpStep_jump hB (hctl ▸ hctlA) hfB, hR.eq.shared, hR.eq.global,
         hR.weaken hcp hasy'⟩
     · have hR' := gen_step ar hR hsafe hfr hcompat hasy
