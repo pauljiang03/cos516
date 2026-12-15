@@ -1,0 +1,134 @@
+PTXLib benchmarks, COS 516
+December 12, 2026
+
+A is the Triton reference, compiled once per kernel for all shapes.
+B is the verified rewrite in PTX/Agent/.
+
+A and B produced identical output bits on all 19 shapes. Both wrote every
+output element and left the guard regions intact.
+
+B ran faster on 13 of the 19 shapes. Graph and wall timings agreed on
+which differences were clear. A result is inconclusive if the 95%
+confidence interval for B/A includes 1.
+
+                  Faster    Slower    Inconclusive
+Plain GEMM             6         1               0
+FlashAttention         3         0               1
+MoE call 1             2         1               1
+MoE call 2             2         1               1
+Total                 13         3               3
+
+Each time is the median in milliseconds per launch. B/A is the median of
+the ratios from paired rounds, so it can differ from the ratio of the two
+times shown. A ratio below 1 favors B.
+
+Plain GEMM
+
+B took 1.00% to 1.93% less graph time on the five square cases. The only
+slowdown was at 256x256x8192, where graph time rose 2.01% and wall time
+rose 2.69%.
+
+M x N x K        Time     A (ms)     B (ms)     B/A  95% CI for B/A
+512x512x512      graph   0.01071    0.01063  0.9900  [0.9884, 0.9937]
+                 wall    0.01304    0.01298  0.9942  [0.9847, 0.9984]
+1024x1024x1024   graph   0.07789    0.07665  0.9844  [0.9825, 0.9876]
+                 wall    0.07814    0.07734  0.9900  [0.9896, 0.9905]
+2048x2048x2048   graph   0.54334    0.53222  0.9807  [0.9778, 0.9828]
+                 wall    0.53908    0.52897  0.9814  [0.9735, 0.9854]
+4096x4096x4096   graph   4.50725    4.44873  0.9876  [0.9783, 0.9902]
+                 wall    4.55282    4.48254  0.9884  [0.9831, 0.9931]
+8192x8192x8192   graph  50.39514   49.56382  0.9825  [0.9652, 0.9907]
+                 wall   50.05438   48.75921  0.9732  [0.9586, 0.9868]
+4096x4096x256    graph   0.42109    0.41904  0.9953  [0.9930, 0.9963]
+                 wall    0.42136    0.41954  0.9958  [0.9956, 0.9963]
+256x256x8192     graph   0.05376    0.05486  1.0201  [1.0164, 1.0251]
+                 wall    0.05415    0.05573  1.0269  [1.0247, 1.0299]
+
+FlashAttention
+
+Each head has width 128. With one batch and 32 heads, B cut graph time by
+2.34% at sequence length 2048. At length 4096, both intervals included 1.
+
+Batches x H x S  Time     A (ms)     B (ms)     B/A  95% CI for B/A
+1x8x1024         graph   0.12763    0.12567  0.9829  [0.9815, 0.9833]
+                 wall    0.12692    0.12482  0.9833  [0.9822, 0.9837]
+1x32x2048        graph   1.73251    1.69005  0.9766  [0.9709, 0.9805]
+                 wall    1.71670    1.67726  0.9757  [0.9743, 0.9782]
+1x32x4096        graph  11.42418   11.39357  0.9967  [0.9953, 1.0014]
+                 wall   11.45297   11.38648  0.9958  [0.9867, 1.0013]
+4x32x4096        graph  67.17901   66.71513  0.9931  [0.9931, 0.9932]
+                 wall   67.20018   66.73637  0.9931  [0.9930, 0.9932]
+
+MoE
+
+Both calls use eight experts and two routes per token. T is the token count.
+The clearest difference between the calls was at 256 tokens and N = K = 4096.
+Graph time fell 2.33% for call 1 and rose 4.47% for call 2.
+
+Call 1
+
+With N = 1024, graph time rose 0.11% at 64 tokens. The result at 256 tokens
+was inconclusive. With N = 4096, graph time fell 2.19% at 1024 tokens.
+
+T x N x K        Time     A (ms)     B (ms)     B/A  95% CI for B/A
+64x1024x4096     graph   0.29621    0.29641  1.0011  [1.0003, 1.0015]
+                 wall    0.29734    0.29758  1.0007  [1.0005, 1.0010]
+256x1024x4096    graph   0.33331    0.32801  0.9884  [0.9733, 1.0016]
+                 wall    0.32192    0.32207  1.0005  [0.9674, 1.0116]
+256x4096x4096    graph   1.39173    1.35935  0.9767  [0.9688, 0.9870]
+                 wall    1.37259    1.32702  0.9725  [0.9504, 0.9998]
+1024x4096x4096   graph   2.90944    2.83697  0.9781  [0.9694, 0.9823]
+                 wall    2.95963    2.89388  0.9781  [0.9715, 0.9821]
+
+Call 2
+
+With N = 1024, graph time fell 2.26% at 64 tokens and 1.53% at 256 tokens.
+At 1024 tokens and N = 4096, the result was inconclusive.
+
+T x N x K        Time     A (ms)     B (ms)     B/A  95% CI for B/A
+64x1024x4096     graph   0.07521    0.07351  0.9774  [0.9774, 0.9775]
+                 wall    0.07674    0.07497  0.9769  [0.9768, 0.9770]
+256x1024x4096    graph   0.07830    0.07710  0.9847  [0.9845, 0.9849]
+                 wall    0.07982    0.07860  0.9847  [0.9846, 0.9849]
+256x4096x4096    graph   0.24269    0.25346  1.0447  [1.0441, 1.0455]
+                 wall    0.24393    0.25518  1.0462  [1.0454, 1.0467]
+1024x4096x4096   graph   0.55907    0.55804  0.9987  [0.9958, 1.0047]
+                 wall    0.55964    0.55795  0.9984  [0.9957, 1.0017]
+
+Assembly and proofs
+
+The counts below come from offline assembly for sm_89 with ptxas 12.9.86
+and nvdisasm 13.1.80. Each pair lists A first and B second. Registers are
+per thread. The assembler reported no spills.
+
+Kernel          PTX entries   Loop SASS   SASS %   Registers   Loop barriers
+Plain GEMM          563/512      105/69   -34.3%      119/96             3/2
+FlashAttention    1868/1735     748/706    -5.6%     255/240           12/12
+MoE call 1          494/420       91/55   -39.6%       96/92             3/2
+MoE call 2          541/431       91/55   -39.6%      115/96             3/2
+
+The SASS count covers one loop iteration through the branch back to the
+top. For FlashAttention, this is an iteration that reuses the query tile
+and skips the output step. The percentage compares B's loop count with A's.
+
+Lean checked all nine obligations and the VerifiedRewrite certificate for
+each kernel pair.
+
+Timing notes
+
+The Colab runs used 21 paired rounds per shape and varied the launch order.
+CUDA events measured repeated graph replays. Wall time includes the host
+launch and synchronization. The current notebooks alternate A and B.
+
+Each 95% interval uses 10,000 bootstrap resamples of whole paired rounds.
+It covers variation within one session, with no adjustment across shapes.
+
+Only the printed timing summaries were available. The FlashAttention run
+used an NVIDIA L4. The Plain GEMM and MoE summaries omit the GPU model.
+
+Local files
+
+gpu_test/colab/                        Benchmark notebooks
+gpu_test/evidence/ptx.sha256           PTX hashes
+gpu_test/evidence/assembly/sm89.log    Disassembly
+gpu_test/evidence/checks/              Lean check logs

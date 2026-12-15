@@ -2,21 +2,14 @@ import Agent.Moe2.KernelA
 open Instr
 
 --- AGENT
--- kernel B: kernel A with these optimizations
--- 1. the `mov.u32 r, 0` directly before an unguarded `ld.global.b32 r` is removed
---    (12 instructions): the load writes the same register in all lanes, so the 0 is never read.
---    (the `mov` before the 4 guarded `ld.global.b16` stay: a guarded load does not write all lanes.)
--- 2. the two `cp.async.wait_group 2` in the loop that can never complete a group are removed
---    (the one before the first barrier of the loop and the second of the two before the
---    third barrier of the loop).
--- 3. ldmatrix writes the fragments directly into the registers that the first 8 mma of the
---    loop read (%r129..%r144). Kernel A loads them into temporary registers, splits each one
---    into two 16 bit registers (mov.b32 {%rs,%rs}) and packs them again before mma.
---    Kernel B has no split and no pack: 16 instructions less before the loop and
---    32 instructions less in each loop iteration.
--- 4. the second set of `mov.b32 %f, 0` (accumulator registers of mma) directly before the loop
---    is removed (32 instructions): the first set (before the zero-trip branch) has written the
---    same value 0 into the same registers, and no instruction between the two sets writes them.
+-- Toggle a single byte offset with XOR and reuse the read base for copies.
+-- Fold the second matrix base into the ldmatrix offsets.
+-- Combine the copy bounds in predicates and select each copy size from constants.
+-- Remove the first loop barrier within the read-only shared-memory window.
+-- Keep one effective wait_group 2 and drop the two redundant waits per iteration.
+-- Load MMA fragments directly into r129..r144, eliminating 16 initial unpacks
+-- and 32 split/pack instructions per iteration.
+-- Drop 12 clears before unconditional metadata loads and 32 duplicate accumulator clears.
 set_option maxRecDepth 100000 in
 def moeGemm2B : List Instr := [
   ld_param_b32 ⟨35⟩ 7,
@@ -244,23 +237,17 @@ def moeGemm2B : List Instr := [
   shl_b64 ⟨47⟩ (.reg ⟨1⟩) 1,
   add_s64 ⟨48⟩ (.reg ⟨47⟩) (.reg ⟨6⟩),
   add_s64 ⟨62⟩ (.reg ⟨48⟩) 128,
-  add_s32 ⟨297⟩ (.reg ⟨106⟩) 8192,
   mov_b32 ⟨333⟩ 0,
-  mov_b32 ⟨300⟩ 1,
-  mov_b32 ⟨299⟩ 4294967295,
+  mov_b32 ⟨300⟩ 0,
   mov_b32 ⟨298⟩ (.reg ⟨106⟩),
   label ⟨3⟩,
   setp_lt_s32 ⟨9⟩ (.reg ⟨333⟩) (.reg ⟨32⟩),
-  add_s32 ⟨168⟩ (.reg ⟨299⟩) 1,
-  setp_gt_s32 ⟨10⟩ (.reg ⟨168⟩) 1,
-  selp_b32 ⟨299⟩ 0 (.reg ⟨168⟩) ⟨10⟩,
-  bar_sync 0,
   add_s32 ⟨169⟩ (.reg ⟨298⟩) (.reg ⟨33⟩),
   ldmatrix_sync_aligned_m8n8_x4_shared_b16 #v[⟨152⟩, ⟨153⟩, ⟨154⟩, ⟨155⟩] ⟨⟨169⟩, 0⟩,
   ldmatrix_sync_aligned_m8n8_x4_shared_b16 #v[⟨164⟩, ⟨165⟩, ⟨166⟩, ⟨167⟩] ⟨⟨169⟩, 2048⟩,
-  add_s32 ⟨170⟩ (.reg ⟨297⟩) (.reg ⟨34⟩),
-  ldmatrix_sync_aligned_m8n8_x4_shared_b16 #v[⟨156⟩, ⟨157⟩, ⟨158⟩, ⟨159⟩] ⟨⟨170⟩, 0⟩,
-  ldmatrix_sync_aligned_m8n8_x4_shared_b16 #v[⟨160⟩, ⟨161⟩, ⟨162⟩, ⟨163⟩] ⟨⟨170⟩, 2048⟩,
+  add_s32 ⟨170⟩ (.reg ⟨298⟩) (.reg ⟨34⟩),
+  ldmatrix_sync_aligned_m8n8_x4_shared_b16 #v[⟨156⟩, ⟨157⟩, ⟨158⟩, ⟨159⟩] ⟨⟨170⟩, 8192⟩,
+  ldmatrix_sync_aligned_m8n8_x4_shared_b16 #v[⟨160⟩, ⟨161⟩, ⟨162⟩, ⟨163⟩] ⟨⟨170⟩, 10240⟩,
   mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 { d := #v[⟨301⟩, ⟨302⟩, ⟨303⟩, ⟨304⟩], a := #v[⟨129⟩, ⟨130⟩, ⟨131⟩, ⟨132⟩], b := #v[⟨133⟩, ⟨134⟩], c := #v[⟨301⟩, ⟨302⟩, ⟨303⟩, ⟨304⟩] },
   mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 { d := #v[⟨305⟩, ⟨306⟩, ⟨307⟩, ⟨308⟩], a := #v[⟨129⟩, ⟨130⟩, ⟨131⟩, ⟨132⟩], b := #v[⟨139⟩, ⟨140⟩], c := #v[⟨305⟩, ⟨306⟩, ⟨307⟩, ⟨308⟩] },
   mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 { d := #v[⟨309⟩, ⟨310⟩, ⟨311⟩, ⟨312⟩], a := #v[⟨129⟩, ⟨130⟩, ⟨131⟩, ⟨132⟩], b := #v[⟨141⟩, ⟨142⟩], c := #v[⟨309⟩, ⟨310⟩, ⟨311⟩, ⟨312⟩] },
@@ -269,36 +256,26 @@ def moeGemm2B : List Instr := [
   mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 { d := #v[⟨321⟩, ⟨322⟩, ⟨323⟩, ⟨324⟩], a := #v[⟨135⟩, ⟨136⟩, ⟨137⟩, ⟨138⟩], b := #v[⟨139⟩, ⟨140⟩], c := #v[⟨321⟩, ⟨322⟩, ⟨323⟩, ⟨324⟩] },
   mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 { d := #v[⟨325⟩, ⟨326⟩, ⟨327⟩, ⟨328⟩], a := #v[⟨135⟩, ⟨136⟩, ⟨137⟩, ⟨138⟩], b := #v[⟨141⟩, ⟨142⟩], c := #v[⟨325⟩, ⟨326⟩, ⟨327⟩, ⟨328⟩] },
   mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 { d := #v[⟨329⟩, ⟨330⟩, ⟨331⟩, ⟨332⟩], a := #v[⟨135⟩, ⟨136⟩, ⟨137⟩, ⟨138⟩], b := #v[⟨143⟩, ⟨144⟩], c := #v[⟨329⟩, ⟨330⟩, ⟨331⟩, ⟨332⟩] },
-  add_s32 ⟨171⟩ (.reg ⟨300⟩) 1,
-  setp_gt_s32 ⟨11⟩ (.reg ⟨171⟩) 1,
-  selp_b32 ⟨300⟩ 0 (.reg ⟨171⟩) ⟨11⟩,
+  xor_b32 ⟨300⟩ (.reg ⟨300⟩) 4096,
   setp_lt_s32 ⟨12⟩ (.reg ⟨8⟩) (.reg ⟨296⟩),
-  shl_b32 ⟨172⟩ (.reg ⟨300⟩) 12,
-  add_s32 ⟨173⟩ (.reg ⟨106⟩) (.reg ⟨172⟩),
   bar_sync 0,
-  add_s32 ⟨145⟩ (.reg ⟨173⟩) (.reg ⟨10⟩),
-  selp_b32 ⟨174⟩ 16 0 ⟨12⟩,
-  selp_b32 ⟨175⟩ (.reg ⟨174⟩) 0 ⟨2⟩,
-  selp_b32 ⟨146⟩ (.reg ⟨175⟩) 0 ⟨9⟩,
+  add_s32 ⟨145⟩ (.reg ⟨298⟩) (.reg ⟨10⟩),
+  and_pred ⟨13⟩ ⟨9⟩ ⟨12⟩,
+  and_pred ⟨10⟩ ⟨13⟩ ⟨2⟩,
+  selp_b32 ⟨146⟩ 16 0 ⟨10⟩,
   cp_async_cg_shared_global ⟨⟨145⟩, 0⟩ ⟨⟨62⟩, 0⟩ (.reg ⟨146⟩),
   add_s32 ⟨147⟩ (.reg ⟨145⟩) 2048,
-  selp_b32 ⟨176⟩ (.reg ⟨174⟩) 0 ⟨3⟩,
-  selp_b32 ⟨148⟩ (.reg ⟨176⟩) 0 ⟨9⟩,
+  and_pred ⟨11⟩ ⟨13⟩ ⟨3⟩,
+  selp_b32 ⟨148⟩ 16 0 ⟨11⟩,
   cp_async_cg_shared_global ⟨⟨147⟩, 0⟩ ⟨⟨63⟩, 0⟩ (.reg ⟨148⟩),
   cp_async_commit_group,
   add_s32 ⟨149⟩ (.reg ⟨145⟩) 8192,
-  selp_b32 ⟨151⟩ (.reg ⟨174⟩) 0 ⟨9⟩,
+  selp_b32 ⟨151⟩ 16 0 ⟨13⟩,
   cp_async_cg_shared_global ⟨⟨149⟩, 0⟩ ⟨⟨64⟩, 0⟩ (.reg ⟨151⟩),
   add_s32 ⟨150⟩ (.reg ⟨145⟩) 10240,
   cp_async_cg_shared_global ⟨⟨150⟩, 0⟩ ⟨⟨65⟩, 0⟩ (.reg ⟨151⟩),
   cp_async_commit_group,
-  add_s32 ⟨177⟩ (.reg ⟨299⟩) 1,
-  setp_gt_s32 ⟨13⟩ (.reg ⟨177⟩) 1,
-  shl_b32 ⟨178⟩ (.reg ⟨177⟩) 11,
-  selp_b32 ⟨179⟩ 0 (.reg ⟨178⟩) ⟨13⟩,
-  shl_b32 ⟨180⟩ (.reg ⟨179⟩) 1,
-  add_s32 ⟨298⟩ (.reg ⟨106⟩) (.reg ⟨180⟩),
-  add_s32 ⟨297⟩ (.reg ⟨298⟩) 8192,
+  add_s32 ⟨298⟩ (.reg ⟨106⟩) (.reg ⟨300⟩),
   cp_async_wait_group 2,
   bar_sync 0,
   add_s32 ⟨181⟩ (.reg ⟨298⟩) (.reg ⟨12⟩),

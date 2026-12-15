@@ -1,1 +1,3 @@
 /PTX/.lake
+/workflow/**/__pycache__/
+/workflow/**/runs/

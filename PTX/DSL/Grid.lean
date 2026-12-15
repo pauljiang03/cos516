@@ -89,3 +89,12 @@ def gridEquiv (gx gy gz n : Nat) (a b : List Instr) : Prop :=
   ∀ arith (start : Grid gx gy gz n),
     (gridTerminates arith a start ↔ gridTerminates arith b start) ∧
     ∀ out, gridOutput arith a start out ↔ gridOutput arith b start out
+
+-- true if the kernel terminates for any grid size and any well-formed start
+def kernelTerminates (kernel : List Instr) : Prop :=
+  ∀ (arith : Arith) (gx gy gz n : Nat) (start : Grid gx gy gz n),
+    start.validStart → gridTerminates arith kernel start
+
+-- true if a and b are equivalent for any grid size and any number of warps per block
+def kernelEquiv (a b : List Instr) : Prop :=
+  ∀ (gx gy gz n : Nat), gridEquiv gx gy gz n a b

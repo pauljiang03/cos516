@@ -97,23 +97,3 @@ def runSched (arith : Arith) (kernel : List Instr) {n : Nat} (sched : List (Fin 
 -- true if all warps are done
 def Config.done {n : Nat} (c : Config n) : Prop :=
   ∀ w, (c.pos w).status = Status.done
-
--- true if some schedule takes all warps in block to ret and block state to final
-def blockReaches (arith : Arith) (kernel : List Instr) {n : Nat} (start final : Block n) : Prop :=
-  ∃ sched c, runSched arith kernel sched (Config.start start) = some c ∧ c.done ∧ c.block = final
-
--- true if after any schedule, some set of steps bring all warps to ret (no step gives none)
-def blockTerminates (arith : Arith) (kernel : List Instr) {n : Nat} (start : Block n) : Prop :=
-  ∀ sched, ∃ more c,
-    runSched arith kernel (sched ++ more) (Config.start start) = some c ∧ c.done
-
--- true if some schedule ends with final global memory out
-def blockOutput (arith : Arith) (kernel : List Instr) {n : Nat} (start : Block n) (out : GlobalMem) : Prop :=
-  ∃ final, blockReaches arith kernel start final ∧ final.global = out
-
--- true if kernels a and b have the same termination and same possible final global memory
--- for any start and any floating point behavior
-def blockEquiv (n : Nat) (a b : List Instr) : Prop :=
-  ∀ arith (start : Block n),
-    (blockTerminates arith a start ↔ blockTerminates arith b start) ∧
-    ∀ out, blockOutput arith a start out ↔ blockOutput arith b start out

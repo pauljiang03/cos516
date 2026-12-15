@@ -11,6 +11,21 @@ open Instr
 -- 2. the two cp.async.wait_group 6 in the loop that can never complete a group are removed
 --    (the one before the first barrier of the loop and the second of the two before the
 --    third barrier of the loop).
+-- 3. Merge the two read-only phases of each staged tile. Both halves now
+--    load after the producer barrier and before the barrier protecting reuse.
+--    This removes one CTA-wide bar.sync per K tile, preserving both waits
+--    that establish readiness in the prologue and loop.
+-- 4. Derive the current ring slot from the iteration count and share it
+--    between the two copy groups. Mask the successor for the next load.
+--    The old comparisons are dead and dropped by ptxas.
+-- 5. Add the 4 KiB slot displacement directly to the shared base instead
+--    of chaining two 2 KiB additions.
+-- 6. Drop the second size selection on all six loop copies. A lane that
+--    still has input data necessarily satisfies the four-tile lookahead
+--    check. The signed prologue branch excludes overflowing K values.
+-- 7. Form all four B source pointers directly with signed mad.wide
+--    from the original column bases and the iteration multiplier 2*j+8.
+--    The truncated stride keeps its original signed interpretation.
 def plainGemmB : List Instr := [
   ld_param_b32 ⟨43⟩ 8,
   ld_param_b32 ⟨42⟩ 5,
@@ -328,10 +343,9 @@ def plainGemmB : List Instr := [
   mov_b32 ⟨334⟩ (.reg ⟨303⟩),
   label ⟨2⟩,
   setp_lt_s32 ⟨18⟩ (.reg ⟨335⟩) (.reg ⟨38⟩),
-  add_s32 ⟨198⟩ (.reg ⟨301⟩) 1,
-  setp_gt_s32 ⟨19⟩ (.reg ⟨198⟩) 3,
-  selp_b32 ⟨301⟩ 0 (.reg ⟨198⟩) ⟨19⟩,
-  bar_sync 0,
+  mad_lo_s32 ⟨198⟩ (.reg ⟨335⟩) 2 8,
+  setp_gt_s32 ⟨19⟩ (.reg ⟨301⟩) 2,
+  and_b32 ⟨301⟩ (.reg ⟨335⟩) 3,
   add_s32 ⟨199⟩ (.reg ⟨300⟩) (.reg ⟨39⟩),
   ldmatrix_sync_aligned_m8n8_x4_shared_b16 #v[⟨182⟩, ⟨183⟩, ⟨184⟩, ⟨185⟩] ⟨⟨199⟩, 0⟩,
   ldmatrix_sync_aligned_m8n8_x4_shared_b16 #v[⟨194⟩, ⟨195⟩, ⟨196⟩, ⟨197⟩] ⟨⟨199⟩, 1024⟩,
@@ -347,20 +361,20 @@ def plainGemmB : List Instr := [
   mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 { d := #v[⟨323⟩, ⟨324⟩, ⟨325⟩, ⟨326⟩], a := #v[⟨163⟩, ⟨164⟩, ⟨165⟩, ⟨166⟩], b := #v[⟨167⟩, ⟨168⟩], c := #v[⟨323⟩, ⟨324⟩, ⟨325⟩, ⟨326⟩] },
   mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 { d := #v[⟨327⟩, ⟨328⟩, ⟨329⟩, ⟨330⟩], a := #v[⟨163⟩, ⟨164⟩, ⟨165⟩, ⟨166⟩], b := #v[⟨169⟩, ⟨170⟩], c := #v[⟨327⟩, ⟨328⟩, ⟨329⟩, ⟨330⟩] },
   mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 { d := #v[⟨331⟩, ⟨332⟩, ⟨333⟩, ⟨334⟩], a := #v[⟨163⟩, ⟨164⟩, ⟨165⟩, ⟨166⟩], b := #v[⟨171⟩, ⟨172⟩], c := #v[⟨331⟩, ⟨332⟩, ⟨333⟩, ⟨334⟩] },
-  add_s64 ⟨46⟩ (.reg ⟨61⟩) (.reg ⟨12⟩),
-  add_s64 ⟨47⟩ (.reg ⟨61⟩) (.reg ⟨11⟩),
-  add_s64 ⟨48⟩ (.reg ⟨61⟩) (.reg ⟨10⟩),
-  add_s64 ⟨49⟩ (.reg ⟨61⟩) (.reg ⟨8⟩),
+  mad_wide_s32 ⟨46⟩ (.reg ⟨126⟩) (.reg ⟨198⟩) (.reg ⟨18⟩),
+  mad_wide_s32 ⟨47⟩ (.reg ⟨126⟩) (.reg ⟨198⟩) (.reg ⟨19⟩),
+  mad_wide_s32 ⟨48⟩ (.reg ⟨126⟩) (.reg ⟨198⟩) (.reg ⟨20⟩),
+  mad_wide_s32 ⟨49⟩ (.reg ⟨126⟩) (.reg ⟨198⟩) (.reg ⟨21⟩),
   add_s32 ⟨202⟩ (.reg ⟨302⟩) 1,
   setp_gt_s32 ⟨20⟩ (.reg ⟨202⟩) 3,
-  selp_b32 ⟨302⟩ 0 (.reg ⟨202⟩) ⟨20⟩,
+  mov_b32 ⟨302⟩ (.reg ⟨301⟩),
   setp_lt_s32 ⟨21⟩ (.reg ⟨9⟩) (.reg ⟨298⟩),
   shl_b32 ⟨203⟩ (.reg ⟨302⟩) 11,
   bar_sync 0,
   add_s32 ⟨204⟩ (.reg ⟨12⟩) (.reg ⟨203⟩),
   add_s32 ⟨173⟩ (.reg ⟨204⟩) 16384,
   selp_b32 ⟨205⟩ 16 0 ⟨21⟩,
-  selp_b32 ⟨175⟩ (.reg ⟨205⟩) 0 ⟨18⟩,
+  mov_b32 ⟨175⟩ (.reg ⟨205⟩),
   cp_async_cg_shared_global ⟨⟨173⟩, 0⟩ ⟨⟨59⟩, 0⟩ (.reg ⟨175⟩),
   add_s32 ⟨174⟩ (.reg ⟨204⟩) 17408,
   cp_async_cg_shared_global ⟨⟨174⟩, 0⟩ ⟨⟨60⟩, 0⟩ (.reg ⟨175⟩),
@@ -370,25 +384,25 @@ def plainGemmB : List Instr := [
   shl_b32 ⟨206⟩ (.reg ⟨302⟩) 12,
   add_s32 ⟨176⟩ (.reg ⟨47⟩) (.reg ⟨206⟩),
   selp_b32 ⟨207⟩ 16 0 ⟨22⟩,
-  selp_b32 ⟨178⟩ (.reg ⟨207⟩) 0 ⟨18⟩,
+  mov_b32 ⟨178⟩ (.reg ⟨207⟩),
   cp_async_cg_shared_global ⟨⟨176⟩, 0⟩ ⟨⟨46⟩, 0⟩ (.reg ⟨178⟩),
   add_s32 ⟨177⟩ (.reg ⟨176⟩) 1024,
   cp_async_cg_shared_global ⟨⟨177⟩, 0⟩ ⟨⟨47⟩, 0⟩ (.reg ⟨178⟩),
   add_s32 ⟨179⟩ (.reg ⟨176⟩) 2048,
   selp_b32 ⟨208⟩ 16 0 ⟨23⟩,
-  selp_b32 ⟨181⟩ (.reg ⟨208⟩) 0 ⟨18⟩,
+  mov_b32 ⟨181⟩ (.reg ⟨208⟩),
   cp_async_cg_shared_global ⟨⟨179⟩, 0⟩ ⟨⟨48⟩, 0⟩ (.reg ⟨181⟩),
   add_s32 ⟨180⟩ (.reg ⟨176⟩) 3072,
   cp_async_cg_shared_global ⟨⟨180⟩, 0⟩ ⟨⟨49⟩, 0⟩ (.reg ⟨181⟩),
   cp_async_commit_group,
   add_s32 ⟨209⟩ (.reg ⟨301⟩) 1,
   setp_gt_s32 ⟨24⟩ (.reg ⟨209⟩) 3,
-  selp_b32 ⟨210⟩ 0 (.reg ⟨209⟩) ⟨24⟩,
+  and_b32 ⟨210⟩ (.reg ⟨209⟩) 3,
   shl_b32 ⟨211⟩ (.reg ⟨210⟩) 11,
   add_s32 ⟨212⟩ (.reg ⟨131⟩) (.reg ⟨211⟩),
   add_s32 ⟨300⟩ (.reg ⟨212⟩) 16384,
   shl_b32 ⟨213⟩ (.reg ⟨210⟩) 12,
-  add_s32 ⟨299⟩ (.reg ⟨212⟩) (.reg ⟨211⟩),
+  add_s32 ⟨299⟩ (.reg ⟨131⟩) (.reg ⟨213⟩),
   cp_async_wait_group 6,
   bar_sync 0,
   add_s32 ⟨214⟩ (.reg ⟨15⟩) (.reg ⟨211⟩),

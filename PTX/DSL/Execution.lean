@@ -34,6 +34,84 @@ def bfe32 (signed : Bool) (a pos len : BitVec 32) : BitVec 32 :=
 def wide (signed : Bool) (x : BitVec 32) : BitVec 64 :=
   if signed then x.signExtend 64 else x.setWidth 64
 
+-- splits a 16 or 32 bit value into bytes (least significant byte first)
+def bytes16 (v : BitVec 16) : List (BitVec 8) :=
+  [v.extractLsb' 0 8, v.extractLsb' 8 8]
+
+def bytes32 (v : BitVec 32) : List (BitVec 8) :=
+  [v.extractLsb' 0 8, v.extractLsb' 8 8, v.extractLsb' 16 8, v.extractLsb' 24 8]
+
+-- puts 2 or 4 bytes back together, starting at data[i]
+def word16 (data : List (BitVec 8)) (i : Nat) : BitVec 16 :=
+  data.getD (i + 1) 0 ++ data.getD i 0
+
+def word32 (data : List (BitVec 8)) (i : Nat) : BitVec 32 :=
+  data.getD (i + 3) 0 ++ data.getD (i + 2) 0 ++ data.getD (i + 1) 0 ++ data.getD i 0
+
+-- reads 32 bit value from memory (4 addr)
+def Mem.read32 {w : Nat} (m : Mem w) (addr : BitVec w) : BitVec 32 :=
+  word32 (m.readBytes addr 4) 0
+
+-- cp.async gives two accesses, one for src and one for dst
+inductive AccessKind where
+  | load
+  | store
+  | copyLoad -- read from global memory
+  | copyStore -- dst in shared memory while the copy is incomplete
+  deriving DecidableEq
+
+-- one memory access of one lane
+structure Access where
+  kind : AccessKind
+  range : Range
+  align : Nat -- address must be a multiple of align
+  data : List (BitVec 8) -- bytes read or written
+
+-- true for a store or the dst of a cp.async
+def Access.write (a : Access) : Bool :=
+  match a.kind with
+  | AccessKind.load => false
+  | AccessKind.store => true
+  | AccessKind.copyLoad => false
+  | AccessKind.copyStore => true
+
+-- true for either access of a cp.async
+def Access.async (a : Access) : Bool :=
+  match a.kind with
+  | AccessKind.load => false
+  | AccessKind.store => false
+  | AccessKind.copyLoad => true
+  | AccessKind.copyStore => true
+
+-- makes a store of data to r
+def Access.store (r : Range) (align : Nat) (data : List (BitVec 8)) : Access :=
+  { kind := AccessKind.store, range := r, align := align, data := data }
+
+-- reads the bytes in r from shared or global memory
+def State.read (s : State) (r : Range) : List (BitVec 8) :=
+  match r with
+  | Range.shared addr size => s.shared.readBytes addr size
+  | Range.global addr size => s.global.readBytes addr size
+
+-- makes a load with the bytes read from r
+def State.load (s : State) (r : Range) (align : Nat) : Access :=
+  { kind := AccessKind.load, range := r, align := align, data := s.read r }
+
+-- only store changes memory (wait_group makes a store for each copy it completes)
+def State.apply (s : State) (a : Access) : State :=
+  match a.kind, a.range with
+  | AccessKind.store, Range.shared addr _ => { s with shared := s.shared.writeBytes addr a.data }
+  | AccessKind.store, Range.global addr _ => { s with global := s.global.writeBytes addr a.data }
+  | _, _ => s
+
+-- records where cp.async will write the 16 bytes
+def AsyncCopy.issue (c : AsyncCopy) : Access :=
+  { kind := AccessKind.copyStore, range := Range.shared c.dst 16, align := 16, data := c.data.toList }
+
+-- store that writes the 16 bytes when wait_group completes the copy
+def AsyncCopy.complete (c : AsyncCopy) : Access :=
+  Access.store (Range.shared c.dst 16) 1 c.data.toList
+
 -- reads the list of n registers (regs) in one thread and gives their values
 def readRegs {n : Nat} (warp : WarpState) (lane : Fin 32) (regs : Vector Reg32 n) :
     Vector (BitVec 32) n :=
@@ -54,6 +132,13 @@ def MmaOperands.readInputs (ops : MmaOperands) (warp : WarpState) (lane : Fin 32
 -- given a, b, c of all 32 threads, outputs 4 output values of a single thread
 abbrev MmaFunc := (Fin 32 → MmaLaneInputs) → Fin 32 → Vector (BitVec 32) 4
 
+-- true if all exponent bits are 1 and the mantissa is nonzero
+def isNaN32 (x : BitVec 32) : Prop :=
+  x.extractLsb' 23 8 = 255#8 ∧ x.extractLsb' 0 23 ≠ 0#23
+
+def isNaN16 (x : BitVec 16) : Prop :=
+  x.extractLsb' 10 5 = 31#5 ∧ x.extractLsb' 0 10 ≠ 0#10
+
 -- floating point operations (uninterpreted)
 structure Arith where
   mma : MmaFunc
@@ -67,6 +152,16 @@ structure Arith where
   fmaF32 : BitVec 32 → BitVec 32 → BitVec 32 → BitVec 32
   ex2F32 : BitVec 32 → BitVec 32
   cvtF32 : BitVec 16 → BitVec 32
+  -- can switch the two inputs to mul and max, and the two factors in fma
+  mulComm : ∀ x y, mulF32 x y = mulF32 y x
+  maxComm : ∀ x y, maxF32 x y = maxF32 y x
+  fmaComm : ∀ x y z, fmaF32 x y z = fmaF32 y x z
+  -- properties of the floating point operations when x is not NaN
+  mulOne : ∀ x, ¬ isNaN32 x → mulF32 x 0x3F800000#32 = x
+  addNegZero : ∀ x, ¬ isNaN32 x → addRound x 0x80000000#32 = x ∧ addRound 0x80000000#32 x = x
+  subZero : ∀ x, ¬ isNaN32 x → subF32 x 0#32 = x
+  maxSelf : ∀ x, ¬ isNaN32 x → maxF32 x x = x
+  cvtRound : ∀ x, ¬ isNaN16 x → cvtF16 (cvtF32 x) = x
 
 -- symbolic add, fix order to simulate commutativity
 def Arith.addF32 (arith : Arith) (x y : BitVec 32) : BitVec 32 :=
@@ -96,19 +191,6 @@ def stepMma (mma : MmaFunc) (ops : MmaOperands) (before : WarpState) : WarpState
         -- else keep original value
         | none => (before lane).r32 reg }
 
--- writes 4 values of 32 bits into memory for one thread
-def storeV4 {w : Nat} (mem : Mem w) (addr : BitVec w) (vals : Vector (BitVec 32) 4) : Mem w :=
-  let m0 := mem.write32 addr vals[0]
-  let m1 := m0.write32 (addr + 4) vals[1]
-  let m2 := m1.write32 (addr + 8) vals[2]
-  m2.write32 (addr + 12) vals[3]
-
--- creates new mem, calls storeV4 for each of its lanes that are "active"
-def storeWarp {w : Nat} (active : Fin 32 → Bool) (warp : WarpState) (addrOf : LaneState → BitVec w)
-    (src : Vector Reg32 4) (mem : Mem w) : Mem w :=
-  (List.finRange 32).foldl
-    (fun m lane => if active lane then storeV4 m (addrOf (warp lane)) (readRegs warp lane src) else m) mem
-
 -- atomic add (read, add, write at once) for one warp, each active lane adds src into global memory at its address
 -- dst of the lane gets the value that was in memory before its add
 def atomAddWarp (arith : Arith) (active : Fin 32 → Bool) (dst : Reg32) (addr : Addr 64) (src : Src32)
@@ -119,14 +201,9 @@ def atomAddWarp (arith : Arith) (active : Fin 32 → Bool) (dst : Reg32) (addr :
         let a := addr.read (before lane).r64
         let old := acc.2.read32 a
         (fun l => if l = lane then (acc.1 l).set32 dst old else acc.1 l,
-          acc.2.write32 a (arith.addF16x2 old (src.read (before lane).r32)))
+          acc.2.writeBytes a (bytes32 (arith.addF16x2 old (src.read (before lane).r32))))
       else acc)
     (before, mem)
-
--- creates new mem, calls "write" for each of its active lanes
-def storeLanes {w : Nat} (active : Fin 32 → Bool) (warp : WarpState)
-    (write : LaneState → Mem w → Mem w) (mem : Mem w) : Mem w :=
-  (List.finRange 32).foldl (fun m lane => if active lane then write (warp lane) m else m) mem
 
 -- gives number of the lane that a lane reads from in shfl.sync.bfly
 def shflBflyLane (lane : Fin 32) (b c : BitVec 32) : Fin 32 :=
@@ -153,39 +230,87 @@ def stepShflBfly (dst : Reg32) (a b c : Src32) (before : WarpState) : WarpState 
 def ldmatrixRowAddr (addr : Addr 32) (warp : WarpState) (k i : Nat) : BitVec 32 :=
   addr.read (warp (Fin.ofNat 32 (8 * k + i))).r32
 
+-- reads up to 16 bytes from global memory (srcSize can be 0)
+def copySource (src : Addr 64) (srcSize : Src32) (state : State) (lane : Fin 32) : Access :=
+  let s := state.warp lane
+  let r := Range.global (src.read s.r64) (min (srcSize.read s.r32).toNat 16)
+  { kind := AccessKind.copyLoad, range := r, align := 16, data := state.read r }
+
+-- creates the AsyncCopy for one lane that executes a cp.async
+-- if srcSize is less than 16, fill the rest with 0s
+def startCopy (dst : Addr 32) (src : Addr 64) (srcSize : Src32) (state : State) (lane : Fin 32) : AsyncCopy where
+  dst := dst.read (state.warp lane).r32
+  data := Vector.ofFn fun i : Fin 16 => (copySource src srcSize state lane).data.getD i.val 0
+
+-- one load of 16 bytes for each row of each of the 4 matrices
+def ldmatrixAccesses (addr : Addr 32) (state : State) : List Access :=
+  (List.range 4).flatMap fun k =>
+    (List.range 8).map fun i => state.load (Range.shared (ldmatrixRowAddr addr state.warp k i) 16) 16
+
+-- list of memory accesses for one active lane (after removing guards)
+def Instr.accesses (arith : Arith) (instr : Instr) (state : State) (lane : Fin 32) : List Access :=
+  let s := state.warp lane
+  match instr with
+  | Instr.ld_shared_v4_b32 _ addr => [state.load (Range.shared (addr.read s.r32) 16) 16]
+  | Instr.st_shared_v4_b32 addr src =>
+      [Access.store (Range.shared (addr.read s.r32) 16) 16 (src.toList.flatMap fun r => bytes32 (s.r32 r))]
+  | Instr.st_global_v4_b32 addr src =>
+      [Access.store (Range.global (addr.read s.r64) 16) 16 (src.toList.flatMap fun r => bytes32 (s.r32 r))]
+  | Instr.ldmatrix_sync_aligned_m8n8_x4_shared_b16 _ addr => ldmatrixAccesses addr state
+  | Instr.ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 _ addr => ldmatrixAccesses addr state
+  | Instr.atom_global_gpu_acq_rel_add_noftz_f16x2 _ addr src =>
+      let r := Range.global (addr.read s.r64) 4
+      [state.load r 4,
+        Access.store r 4 (bytes32 (arith.addF16x2 (state.global.read32 (addr.read s.r64)) (src.read s.r32)))]
+  | Instr.ld_global_b16 _ addr => [state.load (Range.global (addr.read s.r64) 2) 2]
+  | Instr.ld_global_b32 _ addr => [state.load (Range.global (addr.read s.r64) 4) 4]
+  | Instr.ld_global_v4_b32 _ addr => [state.load (Range.global (addr.read s.r64) 16) 16]
+  | Instr.ld_shared_v2_b32 _ addr => [state.load (Range.shared (addr.read s.r32) 8) 8]
+  | Instr.st_shared_b32 addr src =>
+      [Access.store (Range.shared (addr.read s.r32) 4) 4 (bytes32 (src.read s.r32))]
+  | Instr.st_shared_v2_b32 addr src =>
+      [Access.store (Range.shared (addr.read s.r32) 8) 8 (src.toList.flatMap fun r => bytes32 (s.r32 r))]
+  | Instr.st_shared_v4_b16 addr src =>
+      [Access.store (Range.shared (addr.read s.r32) 8) 8 (src.toList.flatMap fun r => bytes16 (s.r16 r))]
+  | Instr.cp_async_cg_shared_global dst src srcSize =>
+      [copySource src srcSize state lane, (startCopy dst src srcSize state lane).issue]
+  | Instr.cp_async_wait_group n => ((state.async lane).done n).map AsyncCopy.complete
+  | _ => []
+
+-- gives all bytes read by the lane in order of the accesses
+def Instr.loaded (arith : Arith) (instr : Instr) (state : State) (lane : Fin 32) : List (BitVec 8) :=
+  ((instr.accesses arith state lane).filter fun a => !a.write).flatMap Access.data
+
+-- gets the stores of all active lanes from the state before the instruction
+-- applies them in order of lane number
+def stepStores (arith : Arith) (active : Fin 32 → Bool) (instr : Instr) (before : State) : State :=
+  (List.finRange 32).foldl
+    (fun s lane => if active lane then (instr.accesses arith before lane).foldl State.apply s else s) before
+
 -- gives the 32 bit value that one lane gets from one of the 4 matrices (2 elements per matrix per lane)
-def ldmatrixValue (trans : Bool) (addr : Addr 32) (shared : SharedMem) (warp : WarpState)
-    (lane : Fin 32) (k : Nat) : BitVec 32 :=
+def ldmatrixValue (trans : Bool) (loaded : List (BitVec 8)) (lane : Fin 32) (k : Nat) : BitVec 32 :=
   -- lanes are in 8 sets of 4 (each lane holds 2 elements per matrix)
   -- one set holds one row of a matrix or one column with trans
   let g := lane.val / 4
   let t := lane.val % 4
+  -- with trans, the two elements are in column g of two consecutive rows
   if trans then
-    let lo := shared.read16 (ldmatrixRowAddr addr warp k (2 * t) + BitVec.ofNat 32 (2 * g))
-    let hi := shared.read16 (ldmatrixRowAddr addr warp k (2 * t + 1) + BitVec.ofNat 32 (2 * g))
+    let lo := word16 loaded (16 * (8 * k + 2 * t) + 2 * g)
+    let hi := word16 loaded (16 * (8 * k + 2 * t + 1) + 2 * g)
     hi ++ lo
   else
-    shared.read32 (ldmatrixRowAddr addr warp k g + BitVec.ofNat 32 (4 * t))
+    -- else the two elements are next to each other in row g
+    word32 loaded (16 * (8 * k + g) + 4 * t)
 
 -- executes one ldmatrix on the warp, for each lane writes 4 values into 4 dst registers
 -- one value from each matrix
-def stepLdmatrix (trans : Bool) (dst : Vector Reg32 4) (addr : Addr 32) (shared : SharedMem)
+def stepLdmatrix (trans : Bool) (dst : Vector Reg32 4) (loaded : Fin 32 → List (BitVec 8))
     (before : WarpState) : WarpState :=
   fun lane =>
-    let s0 := (before lane).set32 dst[0] (ldmatrixValue trans addr shared before lane 0)
-    let s1 := s0.set32 dst[1] (ldmatrixValue trans addr shared before lane 1)
-    let s2 := s1.set32 dst[2] (ldmatrixValue trans addr shared before lane 2)
-    s2.set32 dst[3] (ldmatrixValue trans addr shared before lane 3)
-
--- creates the AsyncCopy for one lane that executes a cp.async
-def startCopy (dst : Addr 32) (src : Addr 64) (srcSize : Src32) (global : GlobalMem)
-    (s : LaneState) : AsyncCopy :=
-  AsyncCopy.start global (dst.read s.r32) (src.read s.r64) (srcSize.read s.r32)
-
--- writes the copies of all 32 lanes into shared memory and gives the new shared memory
--- used to write cp.async.wait_group
-def writeCopies (copies : Fin 32 → List AsyncCopy) (shared : SharedMem) : SharedMem :=
-  (List.finRange 32).foldl (fun m lane => (copies lane).foldl (fun m c => c.write m) m) shared
+    let s0 := (before lane).set32 dst[0] (ldmatrixValue trans (loaded lane) lane 0)
+    let s1 := s0.set32 dst[1] (ldmatrixValue trans (loaded lane) lane 1)
+    let s2 := s1.set32 dst[2] (ldmatrixValue trans (loaded lane) lane 2)
+    s2.set32 dst[3] (ldmatrixValue trans (loaded lane) lane 3)
 
 -- lanes that execute the instruction (active) get state after, else keep state before
 def onActive {α : Type} (active : Fin 32 → Bool) (before after : Fin 32 → α) : Fin 32 → α :=
@@ -196,6 +321,10 @@ def stepActive (arith : Arith) (active : Fin 32 → Bool) (instr : Instr) (befor
   -- applies for each active lane independently
   let perLane (f : LaneState → LaneState) : State :=
     { before with warp := onActive active before.warp fun lane => f (before.warp lane) }
+  -- gives f the registers of the lane and the bytes it loaded
+  let load (f : LaneState → List (BitVec 8) → LaneState) : State :=
+    { before with
+      warp := onActive active before.warp fun lane => f (before.warp lane) (instr.loaded arith before lane) }
   match instr with
   -- move
   | Instr.mov_u16 dst src => perLane fun s => s.set16 dst (src.read s.r16)
@@ -260,55 +389,32 @@ def stepActive (arith : Arith) (active : Fin 32 → Bool) (instr : Instr) (befor
   | Instr.mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32 ops =>
       { before with warp := onActive active before.warp (stepMma arith.mma ops before.warp) }
   -- memory
-  | Instr.ld_shared_v4_b32 dst addr => perLane fun s =>
-      let a := addr.read s.r32
-      let s0 := s.set32 dst[0] (before.shared.read32 a)
-      let s1 := s0.set32 dst[1] (before.shared.read32 (a + 4))
-      let s2 := s1.set32 dst[2] (before.shared.read32 (a + 8))
-      s2.set32 dst[3] (before.shared.read32 (a + 12))
-  | Instr.st_shared_v4_b32 addr src =>
-      { before with
-        shared := storeWarp active before.warp (fun s => addr.read s.r32) src before.shared }
-  | Instr.st_global_v4_b32 addr src =>
-      { before with
-        global := storeWarp active before.warp (fun s => addr.read s.r64) src before.global }
-  | Instr.ldmatrix_sync_aligned_m8n8_x4_shared_b16 dst addr =>
-      { before with warp := onActive active before.warp (stepLdmatrix false dst addr before.shared before.warp) }
-  | Instr.ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 dst addr =>
-      { before with warp := onActive active before.warp (stepLdmatrix true dst addr before.shared before.warp) }
+  | Instr.ld_shared_v4_b32 dst _ => load fun s d =>
+      let s0 := s.set32 dst[0] (word32 d 0)
+      let s1 := s0.set32 dst[1] (word32 d 4)
+      let s2 := s1.set32 dst[2] (word32 d 8)
+      s2.set32 dst[3] (word32 d 12)
+  | Instr.st_shared_v4_b32 _ _ => stepStores arith active instr before
+  | Instr.st_global_v4_b32 _ _ => stepStores arith active instr before
+  | Instr.ldmatrix_sync_aligned_m8n8_x4_shared_b16 dst _ =>
+      { before with warp := onActive active before.warp (stepLdmatrix false dst (instr.loaded arith before) before.warp) }
+  | Instr.ldmatrix_sync_aligned_m8n8_x4_trans_shared_b16 dst _ =>
+      { before with warp := onActive active before.warp (stepLdmatrix true dst (instr.loaded arith before) before.warp) }
   | Instr.atom_global_gpu_acq_rel_add_noftz_f16x2 dst addr src =>
       let r := atomAddWarp arith active dst addr src before.warp before.global
       { before with warp := r.1, global := r.2 }
-  | Instr.ld_global_b16 dst addr => perLane fun s => s.set16 dst (before.global.read16 (addr.read s.r64))
-  | Instr.ld_global_b32 dst addr => perLane fun s => s.set32 dst (before.global.read32 (addr.read s.r64))
-  | Instr.ld_global_v4_b32 dst addr => perLane fun s =>
-      let a := addr.read s.r64
-      let s0 := s.set32 dst[0] (before.global.read32 a)
-      let s1 := s0.set32 dst[1] (before.global.read32 (a + 4))
-      let s2 := s1.set32 dst[2] (before.global.read32 (a + 8))
-      s2.set32 dst[3] (before.global.read32 (a + 12))
-  | Instr.ld_shared_v2_b32 dst addr => perLane fun s =>
-      let a := addr.read s.r32
-      (s.set32 dst[0] (before.shared.read32 a)).set32 dst[1] (before.shared.read32 (a + 4))
-  | Instr.st_shared_b32 addr src =>
-      { before with
-        shared := storeLanes active before.warp
-          (fun s m => m.write32 (addr.read s.r32) (src.read s.r32)) before.shared }
-  | Instr.st_shared_v2_b32 addr src =>
-      { before with
-        shared := storeLanes active before.warp
-          (fun s m => (m.write32 (addr.read s.r32) (s.r32 src[0])).write32 (addr.read s.r32 + 4) (s.r32 src[1]))
-          before.shared }
-  | Instr.st_shared_v4_b16 addr src =>
-      { before with
-        shared := storeLanes active before.warp
-          (fun s m =>
-            let a := addr.read s.r32
-            let m0 := m.write16 a (s.r16 src[0])
-            let m1 := m0.write16 (a + 2) (s.r16 src[1])
-            let m2 := m1.write16 (a + 4) (s.r16 src[2])
-            m2.write16 (a + 6) (s.r16 src[3]))
-          before.shared }
+  | Instr.ld_global_b16 dst _ => load fun s d => s.set16 dst (word16 d 0)
+  | Instr.ld_global_b32 dst _ => load fun s d => s.set32 dst (word32 d 0)
+  | Instr.ld_global_v4_b32 dst _ => load fun s d =>
+      let s0 := s.set32 dst[0] (word32 d 0)
+      let s1 := s0.set32 dst[1] (word32 d 4)
+      let s2 := s1.set32 dst[2] (word32 d 8)
+      s2.set32 dst[3] (word32 d 12)
+  | Instr.ld_shared_v2_b32 dst _ => load fun s d =>
+      (s.set32 dst[0] (word32 d 0)).set32 dst[1] (word32 d 4)
+  | Instr.st_shared_b32 _ _ => stepStores arith active instr before
+  | Instr.st_shared_v2_b32 _ _ => stepStores arith active instr before
+  | Instr.st_shared_v4_b16 _ _ => stepStores arith active instr before
   -- warp shuffle
   | Instr.shfl_sync_bfly_b32 dst a b c _ =>
       { before with warp := onActive active before.warp (stepShflBfly dst a b c before.warp) }
@@ -316,12 +422,12 @@ def stepActive (arith : Arith) (active : Fin 32 → Bool) (instr : Instr) (befor
   | Instr.cp_async_cg_shared_global dst src srcSize =>
       { before with
         async := onActive active before.async fun lane =>
-          (before.async lane).add (startCopy dst src srcSize before.global (before.warp lane)) }
+          (before.async lane).add (startCopy dst src srcSize before lane) }
   | Instr.cp_async_commit_group =>
       { before with async := onActive active before.async fun lane => (before.async lane).commit }
+  -- write the completed copies to shared memory and remove them from each active lane
   | Instr.cp_async_wait_group n =>
-      { before with
-        shared := writeCopies (onActive active (fun _ => []) fun lane => (before.async lane).done n) before.shared
+      { stepStores arith active instr before with
         async := onActive active before.async fun lane => (before.async lane).wait n }
   -- parameters
   | Instr.ld_param_b32 dst param => perLane fun s => s.set32 dst (before.params.b32 param)
